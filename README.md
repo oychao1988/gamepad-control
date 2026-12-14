@@ -5,7 +5,7 @@ IOKit 直读 HID 报文，用 CGEvent 注入鼠标/键盘事件。
 
 ## 安装
 
-1. 从 Releases 下载 `手柄鼠标控制-1.1.dmg`（或自己运行 `./package.sh` 生成）。
+1. 从 [Releases](https://github.com/oychao1988/gamepad-control/releases/tag/v1.1) 下载 `GamepadMouseControl-1.1.dmg`（或自己运行 `./package.sh` 生成）。
 2. 双击 DMG，把「手柄鼠标控制」拖进 Applications。
 3. 首次打开如果提示“来自身份不明的开发者”，右键 App → 「打开」。
 4. 首次启动会请求「辅助功能」权限：系统设置 → 隐私与安全性 → 辅助功能，打开开关。

@@ -5,6 +5,7 @@ import Carbon.HIToolbox
 import AppKit
 import Combine
 import QuartzCore
+import Network
 
 // MARK: - 手柄状态
 
@@ -267,12 +268,96 @@ enum CaptureTarget: Equatable {
     case mode(PadMode, String)
 }
 
+// MARK: - 网页直通
+
+/// 恒大之家页面在前台时会通过隐藏 iframe 定时访问本机 52839 端口。
+/// 收到 /game/on 后的几秒内暂停所有键鼠输出，把按键交还给网页自己的游戏手柄逻辑；
+/// 页面切到后台或发送 /game/off 后自动恢复。不需要用户手动暂停。
+final class GameBridge {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "local.oychao.gamepad.bridge", qos: .utility)
+    private var leaseUntil = Date.distantPast
+    private var listener: NWListener?
+
+    init() {
+        startListener()
+    }
+
+    deinit {
+        listener?.cancel()
+    }
+
+    private func startListener() {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        // 只绑定回环地址，避免被局域网里的其他设备访问。
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: 52839)
+        do {
+            let l = try NWListener(using: params)
+            l.stateUpdateHandler = { [weak self] state in
+                if case .failed = state { self?.listener = nil }
+            }
+            l.newConnectionHandler = { [weak self] connection in
+                self?.accept(connection)
+            }
+            l.start(queue: queue)
+            listener = l
+        } catch {
+            // 端口被占用或系统不允许时静默跳过；网页逻辑仍然独立可用。
+        }
+    }
+
+    private func accept(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, _ in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let line = request.components(separatedBy: "\r\n").first ?? ""
+            let path = line.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+            if path.hasPrefix("/game/off") {
+                self.clearLease()
+            } else if path.hasPrefix("/game/on") {
+                self.extendLease()
+            }
+            let body = self.active() ? "1" : "0"
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                + "Content-Length: \(body.utf8.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                + body
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
+    }
+
+    private func extendLease() {
+        lock.lock()
+        leaseUntil = Date().addingTimeInterval(4)
+        lock.unlock()
+    }
+
+    private func clearLease() {
+        lock.lock()
+        leaseUntil = .distantPast
+        lock.unlock()
+    }
+
+    func active() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return leaseUntil > Date()
+    }
+}
+
 // MARK: - 引擎
 
 final class Engine: ObservableObject {
     @Published var connected = false
     @Published var trusted = AXIsProcessTrusted()
     @Published var enabled = true
+    @Published var gameHolding = false
     @Published var speed = 16.0
     @Published var scrollSpeed = 12.0
     @Published var deadzone = 0.15
@@ -300,6 +385,8 @@ final class Engine: ObservableObject {
     private let tickQueue = DispatchQueue(label: "local.oychao.gamepad.tick", qos: .userInteractive)
 
     private var timer: DispatchSourceTimer?
+    private let gameBridge = GameBridge()
+    private var gameBridgeHeld = false
     private var prevButtons: Set<Int> = []
     private var prevHat = 15
     private var lastLeftClick = Date.distantPast
@@ -759,6 +846,31 @@ final class Engine: ObservableObject {
         publishTester(s, now: now)
         let homeDown = s.buttons.contains(13)
 
+        // 网页（恒大之家探索模式等）正在前台使用时，暂停所有键鼠输出。
+        // 先释放已经按住的鼠标键/键盘键，再把当前按键状态同步给边沿检测，
+        // 这样网页切走时不会把仍按着的键误判成一次新按下。
+        let holding = gameBridge.active()
+        if holding != gameBridgeHeld {
+            gameBridgeHeld = holding
+            releaseAllHeld()
+            if holding, capturing != nil {
+                DispatchQueue.main.async { [weak self] in self?.cancelCapture() }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.gameHolding != holding else { return }
+                self.gameHolding = holding
+                self.lastActivity = Date()
+            }
+        }
+        if holding {
+            prevButtons = s.buttons
+            prevHat = s.hat
+            prevDirs = hatDirections(s.hat)
+            homeDownAt = nil
+            homeLongFired = false
+            homeConsumed = false
+            return
+        }
 
         // 控制已暂停：长按 Home 1.2 秒可重新启用（避免误点面板后只能用真鼠标）
         if !enabled {
@@ -1654,7 +1766,7 @@ private struct SidebarView: View {
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(engine.trusted ? Color.white.opacity(0.55) : Color.orange.opacity(0.9))
                 }
-                Text(engine.enabled ? "运行中 · \(engine.mode.title)" : "已暂停")
+                Text(engine.gameHolding ? "游戏直通" : (engine.enabled ? "运行中 · \(engine.mode.title)" : "已暂停"))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Color.white.opacity(0.4))
                 Text("⌃⌥⌘G 切换")
@@ -1988,6 +2100,7 @@ struct FloatingBallView: View {
     }
 
     private var actionText: String {
+        if engine.gameHolding { return "游戏直通" }
         if !engine.enabled { return "已暂停 · 长按 Home 恢复" }
         return engine.lastAction == "—" ? "待机" : engine.lastAction
     }
@@ -2153,11 +2266,11 @@ final class HUDController {
         panel = p
 
         engine.$connected
-            .combineLatest(engine.$showHUD)
+            .combineLatest(engine.$showHUD, engine.$gameHolding)
             .receive(on: RunLoop.main)
-            .sink { [weak self] connected, show in
+            .sink { [weak self] connected, show, holding in
                 guard let self, let p = self.panel else { return }
-                if connected && show {
+                if connected && show && !holding {
                     p.orderFrontRegardless()
                 } else {
                     p.orderOut(nil)
@@ -2199,11 +2312,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         statusItem = item
 
-        engine.$connected.combineLatest(engine.$enabled)
+        engine.$connected.combineLatest(engine.$enabled, engine.$gameHolding)
             .receive(on: RunLoop.main)
-            .sink { [weak self] connected, enabled in
+            .sink { [weak self] connected, enabled, holding in
                 guard let self, let button = self.statusItem?.button else { return }
-                button.title = enabled ? (connected ? " 手柄" : " 手柄 · 未连接") : " 手柄 · 已暂停"
+                button.title = holding ? " 手柄 · 游戏直通"
+                    : (enabled ? (connected ? " 手柄" : " 手柄 · 未连接") : " 手柄 · 已暂停")
             }
             .store(in: &statusCancellables)
     }
@@ -2247,7 +2361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        let status = NSMenuItem(title: "\(engine.connected ? "已连接" : "未连接") · \(engine.mode.title)\(engine.enabled ? "" : " · 已暂停")",
+        let status = NSMenuItem(title: "\(engine.connected ? "已连接" : "未连接") · \(engine.mode.title)\(engine.enabled ? "" : " · 已暂停")\(engine.gameHolding ? " · 游戏直通" : "")",
                                 action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)

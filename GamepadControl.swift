@@ -6,6 +6,7 @@ import AppKit
 import Combine
 import QuartzCore
 import Network
+import UniformTypeIdentifiers
 
 // MARK: - 手柄状态
 
@@ -23,7 +24,7 @@ struct LogLine: Identifiable {
     let text: String
 }
 
-enum PadMode: Int, CaseIterable {
+enum PadMode: Int, CaseIterable, Codable {
     case mouse = 0, browser, media
 
     var title: String {
@@ -54,6 +55,7 @@ struct PadTrigger: Hashable, Codable {
     }
     static func buttonTitle(_ b: Int) -> String {
         switch b {
+        case 0: return "未绑定"
         case 1: return "A"
         case 2: return "B"
         case 4: return "X"
@@ -158,6 +160,7 @@ enum ActionKind {
     case slow, fast
     case layer(LayerAction)          // 系统动作（复制/切桌面等）
     case hold(CGKeyCode, CGEventFlags)  // 按住型按键（语音输入）
+    case custom(CustomActionKind)
 }
 
 struct ModeAction: Identifiable {
@@ -259,13 +262,178 @@ enum AllActions {
     }
 }
 
-struct StoredTrigger: Codable {
+struct StoredTrigger: Codable, Equatable {
     var mods: [Int]
     var button: Int
 }
 
 enum CaptureTarget: Equatable {
-    case mode(PadMode, String)
+    case profile(String, String)
+}
+
+// MARK: - 配置 / 自定义动作
+
+enum CustomActionKind: Codable, Equatable {
+    case key(code: Int, flags: UInt64)
+    case text(String)
+    case openApp(String)      // bundle id；没有 bundle id 时存 .app 路径
+    case openURL(String)
+    case runShortcut(String)
+    case shell(String)
+
+    var typeTitle: String {
+        switch self {
+        case .key: return "快捷键"
+        case .text: return "输入文本"
+        case .openApp: return "打开 App"
+        case .openURL: return "打开链接"
+        case .runShortcut: return "快捷指令"
+        case .shell: return "Shell"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .key(let code, let flags):
+            return KeyName.shortcut(code: code, flags: CGEventFlags(rawValue: flags))
+        case .text(let s):
+            return s.replacingOccurrences(of: "\n", with: "⏎")
+        case .openApp(let s):
+            return AppName.display(s)
+        case .openURL(let s):
+            return s
+        case .runShortcut(let s):
+            return s
+        case .shell(let s):
+            return s
+        }
+    }
+}
+
+struct CustomAction: Codable, Identifiable, Equatable {
+    var id: String
+    var title: String
+    var kind: CustomActionKind
+}
+
+struct ActionProfile: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var baseMode: PadMode
+    var isBuiltIn: Bool
+    var bindings: [String: StoredTrigger]
+    var customActions: [CustomAction]
+    var appBundleIDs: [String]
+
+    static func builtInID(_ mode: PadMode) -> String { "builtin.\(mode.rawValue)" }
+
+    static func builtIn(_ mode: PadMode) -> ActionProfile {
+        var dict: [String: StoredTrigger] = [:]
+        for a in AllActions.actions(for: mode) {
+            dict[a.id] = StoredTrigger(mods: a.defaultTrigger.mods, button: a.defaultTrigger.button)
+        }
+        return ActionProfile(id: builtInID(mode), name: mode.title, baseMode: mode,
+                             isBuiltIn: true, bindings: dict, customActions: [], appBundleIDs: [])
+    }
+
+    var actions: [ModeAction] {
+        AllActions.actions(for: baseMode) + customActions.map { ca in
+            ModeAction(id: ca.id, title: ca.title, shortcut: ca.kind.summary,
+                       kind: .custom(ca.kind), defaultTrigger: PadTrigger(mods: [], button: 0))
+        }
+    }
+
+    func trigger(for action: ModeAction) -> PadTrigger {
+        if let st = bindings[action.id] { return PadTrigger(mods: st.mods, button: st.button) }
+        return action.defaultTrigger
+    }
+}
+
+enum AppName {
+    static func display(_ target: String) -> String {
+        if target.hasPrefix("/") { return FileManager.default.displayName(atPath: target) }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: target) {
+            return FileManager.default.displayName(atPath: url.path)
+        }
+        return target
+    }
+}
+
+enum KeyName {
+    static func flagText(_ f: CGEventFlags) -> String {
+        var s = ""
+        if f.contains(.maskControl) { s += "⌃" }
+        if f.contains(.maskAlternate) { s += "⌥" }
+        if f.contains(.maskShift) { s += "⇧" }
+        if f.contains(.maskCommand) { s += "⌘" }
+        return s
+    }
+
+    static func shortcut(code: Int, flags: CGEventFlags) -> String {
+        flagText(flags) + name(code: code, shift: flags.contains(.maskShift))
+    }
+
+    static func cgFlags(from m: NSEvent.ModifierFlags) -> CGEventFlags {
+        var f: CGEventFlags = []
+        if m.contains(.control) { f.insert(.maskControl) }
+        if m.contains(.option) { f.insert(.maskAlternate) }
+        if m.contains(.shift) { f.insert(.maskShift) }
+        if m.contains(.command) { f.insert(.maskCommand) }
+        return f
+    }
+
+    static func name(code: Int, shift: Bool = false) -> String {
+        switch code {
+        case 36: return "⏎"
+        case 48: return "⇥"
+        case 49: return "Space"
+        case 51: return "⌫"
+        case 53: return "Esc"
+        case 117: return "⌦"
+        case 123: return "←"
+        case 124: return "→"
+        case 125: return "↓"
+        case 126: return "↑"
+        case 115: return "↖"
+        case 119: return "↘"
+        case 116: return "⇞"
+        case 121: return "⇟"
+        case 122: return "F1"
+        case 120: return "F2"
+        case 99: return "F3"
+        case 118: return "F4"
+        case 96: return "F5"
+        case 97: return "F6"
+        case 98: return "F7"
+        case 100: return "F8"
+        case 101: return "F9"
+        case 109: return "F10"
+        case 103: return "F11"
+        case 111: return "F12"
+        default: break
+        }
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let ptr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+            return "键\(code)"
+        }
+        let data = Unmanaged<CFData>.fromOpaque(ptr).takeUnretainedValue() as Data
+        var result = "键\(code)"
+        data.withUnsafeBytes { raw in
+            guard let layout = raw.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return }
+            var dead: UInt32 = 0
+            var chars = [UniChar](repeating: 0, count: 4)
+            var length = 0
+            let mods: UInt32 = shift ? (UInt32(shiftKey) >> 8) : 0
+            let err = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), mods,
+                                     UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                                     &dead, chars.count, &length, &chars)
+            if err == noErr, length > 0 {
+                let s = String(utf16CodeUnits: chars, count: length)
+                result = s.uppercased()
+            }
+        }
+        return result
+    }
 }
 
 // MARK: - 网页直通
@@ -363,8 +531,11 @@ final class Engine: ObservableObject {
     @Published var deadzone = 0.15
     @Published var slowScale = 0.35
     @Published var fastScale = 1.8
-    @Published var mode: PadMode = .mouse
     @Published var showHUD = true
+    @Published var autoSwitchProfiles = true
+    @Published var activeProfileID = ActionProfile.builtInID(.mouse)
+    @Published var profiles: [ActionProfile] = []
+    @Published var lastExternalAppBundleID: String?
     @Published var lastAction = "—"
     @Published var lastActivity = Date()
     // 测试器数据
@@ -414,10 +585,13 @@ final class Engine: ObservableObject {
     private var centerHeld = false
     private var mouseDownAt = Date.distantPast
     private var lastPostedAction = ""
-    private var lastModeSeen: PadMode = .mouse
+    private var lastProfileSeen = ""
     @Published var capturing: CaptureTarget?
-    @Published var modeBindings: [PadMode: [String: PadTrigger]] = [:]
-    private var modeActionMap: [PadMode: [PadTrigger: ModeAction]] = [:]
+    private var profileActionMaps: [String: [PadTrigger: ModeAction]] = [:]
+    private let tickMapLock = NSLock()
+    private var tickProfileID = ActionProfile.builtInID(.mouse)   // guarded by tickMapLock
+    private var tickActionMap: [PadTrigger: ModeAction] = [:]     // guarded by tickMapLock
+    private var appObserver: NSObjectProtocol?
     private var activeModeActions: [Int: ModeAction] = [:]
     private var slowHeld = false
     private var fastHeld = false
@@ -431,6 +605,13 @@ final class Engine: ObservableObject {
     private var homeConsumed = false
 
     private let src = CGEventSource(stateID: .hidSystemState)
+    private let actionLock = NSLock()
+
+    var mode: PadMode { currentProfile.baseMode }
+
+    var currentProfile: ActionProfile {
+        profiles.first(where: { $0.id == activeProfileID }) ?? profiles.first ?? ActionProfile.builtIn(.mouse)
+    }
 
     init() {
         let d = UserDefaults.standard
@@ -440,47 +621,95 @@ final class Engine: ObservableObject {
         if let v = d.object(forKey: "deadzone") as? Double { deadzone = v }
         if let v = d.object(forKey: "slowScale") as? Double { slowScale = v }
         if let v = d.object(forKey: "fastScale") as? Double { fastScale = v }
-        if let v = d.object(forKey: "mode") as? Int, let m = PadMode(rawValue: v) { mode = m }
         if let v = d.object(forKey: "showHUD") as? Bool { showHUD = v }
+        if let v = d.object(forKey: "autoSwitchProfiles") as? Bool { autoSwitchProfiles = v }
+
+        if let data = d.string(forKey: "profiles")?.data(using: .utf8),
+           let stored = try? JSONDecoder().decode([ActionProfile].self, from: data), !stored.isEmpty {
+            var missing: [ActionProfile] = []
+            for m in PadMode.allCases where !stored.contains(where: { $0.id == ActionProfile.builtInID(m) }) {
+                missing.append(.builtIn(m))
+            }
+            profiles = missing + stored
+        } else {
+            let legacy = Engine.loadLegacyBindings(d)
+            profiles = PadMode.allCases.map { m in
+                var p = ActionProfile.builtIn(m)
+                if let dict = legacy[m] {
+                    p.bindings = Dictionary(uniqueKeysWithValues: dict.map {
+                        ($0.key, StoredTrigger(mods: $0.value.mods, button: $0.value.button))
+                    })
+                }
+                return p
+            }
+            if let v = d.object(forKey: "mode") as? Int, let m = PadMode(rawValue: v) {
+                activeProfileID = ActionProfile.builtInID(m)
+            }
+        }
+        if let saved = d.string(forKey: "activeProfileID"),
+           profiles.contains(where: { $0.id == saved }) {
+            activeProfileID = saved
+        }
+        if !profiles.contains(where: { $0.id == activeProfileID }) {
+            activeProfileID = profiles.first?.id ?? ActionProfile.builtInID(.mouse)
+        }
+
+        rebuildActionMaps()
+        saveProfiles()
+
+        NotificationCenter.default.addObserver(self, selector: #selector(toggle), name: .toggleControl, object: nil)
+        observeApplications()
+        startHID()
+        startTimer()
+        setupHotKey()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        if let appObserver { NSWorkspace.shared.notificationCenter.removeObserver(appObserver) }
+    }
+
+    /// 旧版 modeBindings2 / layerBindings / modeBindings 迁移成三个内置配置。
+    private static func loadLegacyBindings(_ d: UserDefaults) -> [PadMode: [String: PadTrigger]] {
+        var result: [PadMode: [String: PadTrigger]] = [:]
         for m in PadMode.allCases {
             var dict: [String: PadTrigger] = [:]
             for a in AllActions.actions(for: m) { dict[a.id] = a.defaultTrigger }
-            modeBindings[m] = dict
+            result[m] = dict
         }
         if let data = d.string(forKey: "modeBindings2")?.data(using: .utf8),
            let stored = try? JSONDecoder().decode([String: [String: StoredTrigger]].self, from: data) {
             for (modeKey, entries) in stored {
                 guard let raw = Int(modeKey), let m = PadMode(rawValue: raw),
-                      var dict = modeBindings[m] else { continue }
+                      var dict = result[m] else { continue }
                 for (id, st) in entries where dict[id] != nil {
                     dict[id] = PadTrigger(mods: st.mods, button: st.button)
                 }
-                modeBindings[m] = dict
+                result[m] = dict
             }
         } else {
-            // 迁移旧版：layerBindings（系统动作，三模式通用）与 modeBindings（模式动作）
             if let stored = d.dictionary(forKey: "layerBindings") as? [String: [Int]] {
                 for (k, pair) in stored where pair.count == 2 {
                     if let a = LayerAction(rawValue: k) {
                         let t = PadTrigger(layer: pair[0], button: pair[1])
-                        for m in PadMode.allCases { modeBindings[m]?["sys." + a.rawValue] = t }
+                        for m in PadMode.allCases { result[m]?["sys." + a.rawValue] = t }
                     }
                 }
             }
             if let stored = d.dictionary(forKey: "modeBindings") as? [String: [String: [Int]]] {
                 for (modeKey, entries) in stored {
                     guard let raw = Int(modeKey), let m = PadMode(rawValue: raw),
-                          var dict = modeBindings[m] else { continue }
+                          var dict = result[m] else { continue }
                     for (id, pair) in entries where pair.count == 2 && dict[id] != nil {
                         dict[id] = PadTrigger(layer: pair[0], button: pair[1])
                     }
-                    modeBindings[m] = dict
+                    result[m] = dict
                 }
             }
         }
         // 旧版本可能把 LT/RT 记成 9/10：统一成 30/31，并解决由此产生的重复绑定。
         for m in PadMode.allCases {
-            guard var dict = modeBindings[m] else { continue }
+            guard var dict = result[m] else { continue }
             let old = dict
             var changed = Set<String>()
             for (id, t) in old { let n = t.normalized; dict[id] = n; if n != t { changed.insert(id) } }
@@ -498,20 +727,14 @@ final class Engine: ObservableObject {
                 var used = Set(dict.values)
                 for loser in ordered.dropFirst() {
                     var cand: PadTrigger?
-                    if let d = defs[loser], !used.contains(d), d != t { cand = d }
+                    if let dd = defs[loser], !used.contains(dd), dd != t { cand = dd }
                     if cand == nil, let wd = defs[winner], !used.contains(wd) { cand = wd }
                     if let c = cand { dict[loser] = c; used.insert(c) }
                 }
             }
-            modeBindings[m] = dict
+            result[m] = dict
         }
-        rebuildModeActionMap()
-        saveModeBindings()
-
-        NotificationCenter.default.addObserver(self, selector: #selector(toggle), name: .toggleControl, object: nil)
-        startHID()
-        startTimer()
-        setupHotKey()
+        return result
     }
 
     @objc private func toggle() {
@@ -520,54 +743,192 @@ final class Engine: ObservableObject {
         lastActivity = Date()
     }
 
-    func setMode(_ m: PadMode) {
-        guard m != mode else { return }
+    func setProfile(_ id: String) {
+        guard id != activeProfileID, let p = profiles.first(where: { $0.id == id }) else { return }
         if capturing != nil { cancelCapture() }
-        mode = m
-        UserDefaults.standard.set(m.rawValue, forKey: "mode")
-        lastAction = "模式：\(m.title)"
+        activeProfileID = id
+        UserDefaults.standard.set(id, forKey: "activeProfileID")
+        publishTickMap()
+        lastAction = "配置：\(p.name)"
         lastActivity = Date()
     }
 
-    func cycleMode() {
-        let all = PadMode.allCases
-        let next = all[((all.firstIndex(of: mode) ?? 0) + 1) % all.count]
-        setMode(next)
+    func cycleProfile() {
+        guard !profiles.isEmpty else { return }
+        let idx = profiles.firstIndex(where: { $0.id == activeProfileID }) ?? 0
+        setProfile(profiles[(idx + 1) % profiles.count].id)
+    }
+
+    func setAutoSwitch(_ on: Bool) {
+        autoSwitchProfiles = on
+        saveProfiles()
+    }
+
+    // MARK: 配置管理
+
+    @discardableResult
+    func addProfile(name: String, baseMode: PadMode) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var p = ActionProfile.builtIn(baseMode)
+        p.id = "custom.profile." + UUID().uuidString
+        p.name = trimmed.isEmpty ? "配置 \(profiles.count + 1)" : trimmed
+        p.isBuiltIn = false
+        profiles.append(p)
+        rebuildActionMaps()
+        saveProfiles()
+        return p.id
+    }
+
+    func renameProfile(_ id: String, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        profiles[idx].name = trimmed
+        saveProfiles()
+        if id == activeProfileID { lastActivity = Date() }
+    }
+
+    func duplicateProfile(_ id: String) {
+        guard let src = profiles.first(where: { $0.id == id }) else { return }
+        var copy = src
+        copy.id = "custom.profile." + UUID().uuidString
+        copy.isBuiltIn = false
+        copy.name = src.name + " 副本"
+        copy.appBundleIDs = []
+        var newBindings: [String: StoredTrigger] = [:]
+        for (key, t) in src.bindings where !src.customActions.contains(where: { $0.id == key }) {
+            newBindings[key] = t
+        }
+        var newCustom: [CustomAction] = []
+        for ca in src.customActions {
+            var n = ca
+            let newID = "custom." + UUID().uuidString
+            n.id = newID
+            newCustom.append(n)
+            if let t = src.bindings[ca.id] { newBindings[newID] = t }
+        }
+        copy.customActions = newCustom
+        copy.bindings = newBindings
+        profiles.append(copy)
+        rebuildActionMaps()
+        saveProfiles()
+    }
+
+    func deleteProfile(_ id: String) {
+        guard let p = profiles.first(where: { $0.id == id }), !p.isBuiltIn, profiles.count > 1 else { return }
+        if capturing != nil { cancelCapture() }
+        profiles.removeAll { $0.id == id }
+        if activeProfileID == id { activeProfileID = profiles.first?.id ?? ActionProfile.builtInID(.mouse) }
+        rebuildActionMaps()
+        saveProfiles()
+        lastActivity = Date()
+    }
+
+    func addAppRule(bundleID: String, to profileID: String) {
+        guard !bundleID.isEmpty, let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
+        for i in profiles.indices { profiles[i].appBundleIDs.removeAll { $0 == bundleID } }
+        profiles[idx].appBundleIDs.append(bundleID)
+        saveProfiles()
+    }
+
+    func removeAppRule(bundleID: String, from profileID: String) {
+        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
+        profiles[idx].appBundleIDs.removeAll { $0 == bundleID }
+        saveProfiles()
+    }
+
+    @discardableResult
+    func addCustomAction(title: String, kind: CustomActionKind, to profileID: String) -> String? {
+        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return nil }
+        let id = "custom." + UUID().uuidString
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let action = CustomAction(id: id, title: trimmed.isEmpty ? kind.typeTitle : trimmed, kind: kind)
+        let trigger = firstFreeTrigger(in: profiles[idx])
+        profiles[idx].customActions.append(action)
+        profiles[idx].bindings[id] = StoredTrigger(mods: trigger.mods, button: trigger.button)
+        rebuildActionMaps()
+        saveProfiles()
+        return id
+    }
+
+    func updateCustomAction(id: String, title: String, kind: CustomActionKind, in profileID: String) {
+        guard let idx = profiles.firstIndex(where: { $0.id == profileID }),
+              let cidx = profiles[idx].customActions.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        profiles[idx].customActions[cidx].title = trimmed.isEmpty ? kind.typeTitle : trimmed
+        profiles[idx].customActions[cidx].kind = kind
+        rebuildActionMaps()
+        saveProfiles()
+    }
+
+    func removeCustomAction(id: String, from profileID: String) {
+        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
+        profiles[idx].customActions.removeAll { $0.id == id }
+        profiles[idx].bindings[id] = nil
+        if capturing == .profile(profileID, id) { cancelCapture() }
+        rebuildActionMaps()
+        saveProfiles()
+    }
+
+    private func firstFreeTrigger(in profile: ActionProfile) -> PadTrigger {
+        var used = Set<PadTrigger>()
+        for a in profile.actions {
+            let t = profile.trigger(for: a)
+            if t.button != 0 { used.insert(t) }
+        }
+        let buttons = [1, 2, 4, 5, 7, 8, 11, 12, 30, 31, 101, 102, 103, 104]
+        var candidates: [PadTrigger] = buttons.map { PadTrigger(mods: [], button: $0) }
+        for mod in [14, 15] {
+            for b in buttons + [13] {
+                candidates.append(PadTrigger(mods: [mod], button: b))
+            }
+        }
+        return candidates.first(where: { !used.contains($0) }) ?? PadTrigger(mods: [], button: 0)
     }
 
     // MARK: 键位绑定
 
-    var currentModeActions: [ModeAction] {
-        AllActions.actions(for: mode)
+    var currentModeActions: [ModeAction] { currentProfile.actions }
+
+    func trigger(for action: ModeAction, profileID: String? = nil) -> PadTrigger {
+        let id = profileID ?? activeProfileID
+        return profiles.first(where: { $0.id == id })?.trigger(for: action) ?? action.defaultTrigger
     }
 
-    func modeTrigger(for action: ModeAction) -> PadTrigger {
-        modeBindings[mode]?[action.id] ?? action.defaultTrigger
-    }
-
-    private func rebuildModeActionMap() {
-        var map: [PadMode: [PadTrigger: ModeAction]] = [:]
-        for m in PadMode.allCases {
+    private func rebuildActionMaps() {
+        var maps: [String: [PadTrigger: ModeAction]] = [:]
+        for p in profiles {
             var mm: [PadTrigger: ModeAction] = [:]
-            for a in AllActions.actions(for: m) {
-                let t = modeBindings[m]?[a.id] ?? a.defaultTrigger
+            for a in p.actions {
+                let t = p.trigger(for: a)
+                guard t.button != 0 else { continue }
                 mm[t] = a
             }
-            map[m] = mm
+            maps[p.id] = mm
         }
-        modeActionMap = map
+        profileActionMaps = maps
+        publishTickMap()
     }
 
-    private func saveModeBindings() {
-        var raw: [String: [String: StoredTrigger]] = [:]
-        for (m, dict) in modeBindings {
-            var entries: [String: StoredTrigger] = [:]
-            for (id, t) in dict { entries[id] = StoredTrigger(mods: t.mods, button: t.button) }
-            raw[String(m.rawValue)] = entries
+    private func publishTickMap() {
+        let map = profileActionMaps[activeProfileID] ?? [:]
+        tickMapLock.lock()
+        tickProfileID = activeProfileID
+        tickActionMap = map
+        tickMapLock.unlock()
+    }
+
+    private func tickState() -> (String, [PadTrigger: ModeAction]) {
+        tickMapLock.lock()
+        defer { tickMapLock.unlock() }
+        return (tickProfileID, tickActionMap)
+    }
+
+    private func saveProfiles() {
+        if let data = try? JSONEncoder().encode(profiles), let str = String(data: data, encoding: .utf8) {
+            UserDefaults.standard.set(str, forKey: "profiles")
         }
-        if let data = try? JSONEncoder().encode(raw), let str = String(data: data, encoding: .utf8) {
-            UserDefaults.standard.set(str, forKey: "modeBindings2")
-        }
+        UserDefaults.standard.set(activeProfileID, forKey: "activeProfileID")
+        UserDefaults.standard.set(autoSwitchProfiles, forKey: "autoSwitchProfiles")
     }
 
     func beginCapture(_ target: CaptureTarget) {
@@ -583,15 +944,20 @@ final class Engine: ObservableObject {
         captureLocked = false
     }
 
-    func resetAllBindings() {
+    func resetCurrentBindings() {
         cancelCapture()
-        for m in PadMode.allCases {
-            var dict: [String: PadTrigger] = [:]
-            for a in AllActions.actions(for: m) { dict[a.id] = a.defaultTrigger }
-            modeBindings[m] = dict
+        guard let idx = profiles.firstIndex(where: { $0.id == activeProfileID }) else { return }
+        var dict: [String: StoredTrigger] = [:]
+        for a in profiles[idx].actions {
+            if a.id.hasPrefix("custom.") {
+                dict[a.id] = StoredTrigger(mods: [], button: 0)
+            } else {
+                dict[a.id] = StoredTrigger(mods: a.defaultTrigger.mods, button: a.defaultTrigger.button)
+            }
         }
-        rebuildModeActionMap()
-        saveModeBindings()
+        profiles[idx].bindings = dict
+        rebuildActionMaps()
+        saveProfiles()
         releaseAllHeld()
         lastActivity = Date()
     }
@@ -602,15 +968,22 @@ final class Engine: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             switch target {
-            case .mode(let m, let id):
-                guard var dict = self.modeBindings[m], let old = dict[id] else { return }
-                if let other = dict.first(where: { $0.value == trigger && $0.key != id })?.key {
+            case .profile(let pid, let id):
+                guard let idx = self.profiles.firstIndex(where: { $0.id == pid }),
+                      let act = self.profiles[idx].actions.first(where: { $0.id == id }) else { return }
+                var dict = self.profiles[idx].bindings
+                let oldTrigger = self.profiles[idx].trigger(for: act)
+                let old = StoredTrigger(mods: oldTrigger.mods, button: oldTrigger.button)
+                if let other = dict.first(where: {
+                    $0.value.button != 0 && $0.key != id &&
+                    $0.value.mods == trigger.mods && $0.value.button == trigger.button
+                })?.key {
                     dict[other] = old
                 }
-                dict[id] = trigger
-                self.modeBindings[m] = dict
-                self.rebuildModeActionMap()
-                self.saveModeBindings()
+                dict[id] = StoredTrigger(mods: trigger.mods, button: trigger.button)
+                self.profiles[idx].bindings = dict
+                self.rebuildActionMaps()
+                self.saveProfiles()
             }
             self.releaseAllHeld()
             self.capturing = nil
@@ -654,6 +1027,33 @@ final class Engine: ObservableObject {
         case 4, 5: return ModeActions.dirDown
         case 6: return ModeActions.dirLeft
         default: return nil
+        }
+    }
+
+    private func observeApplications() {
+        if let app = NSWorkspace.shared.frontmostApplication,
+           let bundle = app.bundleIdentifier, bundle != Bundle.main.bundleIdentifier {
+            lastExternalAppBundleID = bundle
+        }
+        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let bundle = app.bundleIdentifier
+            if let bundle, bundle != Bundle.main.bundleIdentifier {
+                self.lastExternalAppBundleID = bundle
+            }
+            guard self.autoSwitchProfiles, let bundle else { return }
+            if let target = self.profiles.first(where: { $0.appBundleIDs.contains(bundle) }),
+               target.id != self.activeProfileID {
+                self.setProfile(target.id)
+            }
+        }
+        if autoSwitchProfiles, let bundle = lastExternalAppBundleID,
+           let target = profiles.first(where: { $0.appBundleIDs.contains(bundle) }),
+           target.id != activeProfileID {
+            setProfile(target.id)
         }
     }
 
@@ -793,8 +1193,13 @@ final class Engine: ObservableObject {
     }
 
     private func action(_ s: String) {
-        guard s != lastPostedAction else { return }
+        actionLock.lock()
+        if s == lastPostedAction {
+            actionLock.unlock()
+            return
+        }
         lastPostedAction = s
+        actionLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.lastAction != s else { return }
             self.lastAction = s
@@ -903,9 +1308,10 @@ final class Engine: ObservableObject {
             return
         }
 
-        // 模式切换时把按着的按键弹起来，避免卡在按下状态
-        if mode != lastModeSeen {
-            lastModeSeen = mode
+        // 配置切换时把按着的按键弹起来，避免卡在按下状态
+        let (pid, actionMap) = tickState()
+        if pid != lastProfileSeen {
+            lastProfileSeen = pid
             releaseAllHeld()
         }
 
@@ -918,7 +1324,7 @@ final class Engine: ObservableObject {
             prevButtons = s.buttons
             // 只释放当前确实按着的模式动作（例如点「修改」的那个左键），
             // 不把 L3/R3 的松开当成单击动作。
-            for b in capRemoved where activeModeActions[b] != nil { release(b) }
+            for b in capRemoved where activeModeActions[b] != nil { release(b, map: actionMap) }
             prevHat = s.hat
             prevDirs = hatDirections(s.hat)
             homeDownAt = nil
@@ -945,8 +1351,8 @@ final class Engine: ObservableObject {
         let added = s.buttons.subtracting(prevButtons)
         let removed = prevButtons.subtracting(s.buttons)
         prevButtons = s.buttons
-        for b in added { press(b, layerKey: layerKey, now: now) }
-        for b in removed { release(b) }
+        for b in added { press(b, layerKey: layerKey, now: now, map: actionMap) }
+        for b in removed { release(b, map: actionMap) }
 
         // Home：短按执行绑定的动作（默认调度中心），长按 0.7 秒切换模式
         if homeDown {
@@ -954,12 +1360,12 @@ final class Engine: ObservableObject {
                 if homeDownAt == nil { homeDownAt = now }
                 if let t = homeDownAt, !homeLongFired, now.timeIntervalSince(t) > 0.7 {
                     homeLongFired = true
-                    DispatchQueue.main.async { [weak self] in self?.cycleMode() }
+                    DispatchQueue.main.async { [weak self] in self?.cycleProfile() }
                 }
             }
         } else {
             if !homeConsumed, layerKey == 0, let t = homeDownAt, !homeLongFired, now.timeIntervalSince(t) <= 0.7,
-               let a = modeActionMap[mode]?[PadTrigger(mods: [], button: 13)] {
+               let a = actionMap[PadTrigger(mods: [], button: 13)] {
                 performTap(a)
             }
             homeDownAt = nil
@@ -975,11 +1381,11 @@ final class Engine: ObservableObject {
             prevDirs = dirs
             for d in addedDirs {
                 let mods = layerKey != 0 ? [layerKey] : []
-                if !mods.isEmpty, modeActionMap[mode]?[PadTrigger(mods: mods, button: d)] != nil {
+                if !mods.isEmpty, actionMap[PadTrigger(mods: mods, button: d)] != nil {
                     layerUsed.insert(layerKey)
-                    pressTrigger(PadTrigger(mods: mods, button: d))
+                    pressTrigger(PadTrigger(mods: mods, button: d), map: actionMap)
                 } else {
-                    pressTrigger(PadTrigger(mods: [], button: d))
+                    pressTrigger(PadTrigger(mods: [], button: d), map: actionMap)
                 }
             }
             for d in removedDirs { releaseTrigger(PadTrigger(mods: [], button: d)) }
@@ -1184,7 +1590,7 @@ final class Engine: ObservableObject {
         e?.post(tap: .cghidEventTap)
     }
 
-    private func press(_ b: Int, layerKey: Int, now: Date) {
+    private func press(_ b: Int, layerKey: Int, now: Date, map: [PadTrigger: ModeAction]) {
         if b == 14 || b == 15 {
             layerDownAt[b] = now
             layerUsed.remove(b)
@@ -1194,30 +1600,30 @@ final class Engine: ObservableObject {
         if b == 13 {
             if !mods.isEmpty {
                 homeConsumed = true
-                if modeActionMap[mode]?[PadTrigger(mods: mods, button: 13)] != nil {
+                if map[PadTrigger(mods: mods, button: 13)] != nil {
                     layerUsed.insert(layerKey)
-                    pressTrigger(PadTrigger(mods: mods, button: 13))
+                    pressTrigger(PadTrigger(mods: mods, button: 13), map: map)
                 }
             }
-            // 单独按 Home：松开时短按触发；按住 0.7 秒切换模式
+            // 单独按 Home：松开时短按触发；按住 0.7 秒切换配置
             return
         }
         if mods.isEmpty {
-            pressTrigger(PadTrigger(mods: [], button: b))
-        } else if modeActionMap[mode]?[PadTrigger(mods: mods, button: b)] != nil {
+            pressTrigger(PadTrigger(mods: [], button: b), map: map)
+        } else if map[PadTrigger(mods: mods, button: b)] != nil {
             layerUsed.insert(layerKey)
-            pressTrigger(PadTrigger(mods: mods, button: b))
+            pressTrigger(PadTrigger(mods: mods, button: b), map: map)
         } else {
-            pressTrigger(PadTrigger(mods: [], button: b))
+            pressTrigger(PadTrigger(mods: [], button: b), map: map)
         }
     }
 
-    private func release(_ b: Int) {
+    private func release(_ b: Int, map: [PadTrigger: ModeAction]) {
         if b == 14 || b == 15 {
             let used = layerUsed.contains(b)
             layerUsed.remove(b)
             layerDownAt[b] = nil
-            if !used, let a = modeActionMap[mode]?[PadTrigger(mods: [], button: b)] {
+            if !used, let a = map[PadTrigger(mods: [], button: b)] {
                 performTap(a)
             }
             return
@@ -1227,8 +1633,8 @@ final class Engine: ObservableObject {
         }
     }
 
-    private func pressTrigger(_ t: PadTrigger) {
-        guard let a = modeActionMap[mode]?[t] else { return }
+    private func pressTrigger(_ t: PadTrigger, map: [PadTrigger: ModeAction]) {
+        guard let a = map[t] else { return }
         activeModeActions[t.button] = a
         performMode(a, down: true)
     }
@@ -1263,6 +1669,90 @@ final class Engine: ObservableObject {
             if down { perform(a) }
         case .hold(let code, let flags):
             if down { holdKeyDown(code, flags); action(act.title) } else { holdKeyUp(code, flags) }
+        case .custom(let kind):
+            if down { performCustom(kind); action(act.title) }
+        }
+    }
+
+    private func performCustom(_ kind: CustomActionKind) {
+        switch kind {
+        case .key(let code, let flags):
+            key(CGKeyCode(code), flags: CGEventFlags(rawValue: flags))
+        case .text(let text):
+            typeText(text)
+        case .openApp(let target):
+            openApp(target)
+        case .openURL(let s):
+            guard let url = URL(string: s), let scheme = url.scheme, !scheme.isEmpty else {
+                action("链接无效")
+                return
+            }
+            DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+        case .runShortcut(let name):
+            runProcess("/usr/bin/shortcuts", ["run", name], label: "快捷指令")
+        case .shell(let command):
+            runProcess("/bin/zsh", ["-c", command], label: "Shell")
+        }
+    }
+
+    private func typeText(_ text: String) {
+        guard !text.isEmpty else { return }
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard let self else { return }
+            for ch in text {
+                if ch == "\n" { self.key(36); continue }
+                if ch == "\t" { self.key(48); continue }
+                let units = Array(String(ch).utf16)
+                for down in [true, false] {
+                    guard let e = CGEvent(keyboardEventSource: self.src, virtualKey: 0, keyDown: down) else { continue }
+                    units.withUnsafeBufferPointer { buf in
+                        if let base = buf.baseAddress {
+                            e.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base)
+                        }
+                    }
+                    e.post(tap: .cghidEventTap)
+                }
+                usleep(1200)
+            }
+        }
+    }
+
+    private func openApp(_ target: String) {
+        let url: URL?
+        if target.hasPrefix("/") {
+            url = URL(fileURLWithPath: target)
+        } else {
+            url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: target)
+        }
+        guard let appURL = url else {
+            action("找不到 App")
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        DispatchQueue.main.async { [weak self] in
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, error in
+                if error != nil { self?.action("打开 App 失败") }
+            }
+        }
+    }
+
+    private func runProcess(_ path: String, _ args: [String], label: String) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: path)
+            p.arguments = args
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            do {
+                try p.run()
+                p.waitUntilExit()
+                if p.terminationStatus != 0 {
+                    self?.action("\(label) 失败（\(p.terminationStatus)）")
+                }
+            } catch {
+                self?.action("\(label) 无法运行")
+            }
         }
     }
 
@@ -1445,167 +1935,676 @@ private struct PressToggle: View {
     }
 }
 
-private struct ModeSegment: View {
-    let current: PadMode
-    let select: (PadMode) -> Void
-    @State private var pressedMode: PadMode?
+private enum CustomActionType: Int, CaseIterable {
+    case key, text, app, url, shortcut, shell
+
+    var title: String {
+        switch self {
+        case .key: return "快捷键"
+        case .text: return "文本"
+        case .app: return "App"
+        case .url: return "链接"
+        case .shortcut: return "快捷指令"
+        case .shell: return "Shell"
+        }
+    }
+}
+
+private final class ShortcutRecorderModel: ObservableObject {
+    @Published var isRecording = false
+    @Published var code: Int?
+    @Published var flags: CGEventFlags = []
+    private var monitor: Any?
+
+    var display: String {
+        guard let code else { return "未设置" }
+        return KeyName.shortcut(code: code, flags: flags)
+    }
+
+    func start() {
+        stop()
+        isRecording = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self, self.isRecording else { return event }
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if event.keyCode == 53 && mods.isEmpty {
+                self.stop()
+                return nil
+            }
+            self.code = Int(event.keyCode)
+            self.flags = KeyName.cgFlags(from: mods)
+            self.stop()
+            return nil
+        }
+    }
+
+    func stop() {
+        isRecording = false
+        if let m = monitor {
+            NSEvent.removeMonitor(m)
+            monitor = nil
+        }
+    }
+
+    deinit {
+        if let m = monitor { NSEvent.removeMonitor(m) }
+    }
+}
+
+private struct ProfileEditorRequest: Identifiable {
+    enum Mode {
+        case new
+        case rename(String)
+    }
+    let id = UUID()
+    let mode: Mode
+}
+
+private struct CustomActionEditorRequest: Identifiable {
+    let id = UUID()
+    let profileID: String
+    let action: CustomAction?
+}
+
+private struct ProfileEditorSheet: View {
+    @ObservedObject var engine: Engine
+    let request: ProfileEditorRequest
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var baseMode: PadMode
+
+    init(engine: Engine, request: ProfileEditorRequest) {
+        self.engine = engine
+        self.request = request
+        switch request.mode {
+        case .new:
+            _name = State(initialValue: "配置 \(engine.profiles.count + 1)")
+            _baseMode = State(initialValue: engine.currentProfile.baseMode)
+        case .rename(let id):
+            let p = engine.profiles.first(where: { $0.id == id })
+            _name = State(initialValue: p?.name ?? "")
+            _baseMode = State(initialValue: p?.baseMode ?? .mouse)
+        }
+    }
+
+    private var isNew: Bool {
+        if case .new = request.mode { return true }
+        return false
+    }
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(PadMode.allCases, id: \.self) { m in
-                Text(m.title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(m == current ? Color.white : Color.white.opacity(0.5))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(m == current ? Color.white.opacity(0.14) : Color.clear)
-                    )
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { _ in
-                                if pressedMode != m { pressedMode = m; select(m) }
-                            }
-                            .onEnded { _ in pressedMode = nil }
-                    )
+        VStack(alignment: .leading, spacing: 14) {
+            Text(isNew ? "新建配置" : "重命名配置")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.92))
+            VStack(alignment: .leading, spacing: 6) {
+                Text("名称")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.45))
+                TextField("配置名称", text: $name)
+                    .textFieldStyle(.roundedBorder)
+            }
+            if isNew {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("基础动作集")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.45))
+                    Picker("", selection: $baseMode) {
+                        ForEach(PadMode.allCases, id: \.self) { m in
+                            Text(m.title).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    Text("决定内置动作列表和默认键位；创建后不可更改。")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.3))
+                }
+            } else {
+                Text("基础动作集：\(baseMode.title)（创建后不可更改）")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.4))
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                PressButton(title: "取消") { dismiss() }
+                PressButton(title: "保存") {
+                    switch request.mode {
+                    case .new:
+                        let id = engine.addProfile(name: name, baseMode: baseMode)
+                        engine.setProfile(id)
+                    case .rename(let id):
+                        engine.renameProfile(id, to: name)
+                    }
+                    dismiss()
+                }
             }
         }
-        .padding(2)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05)))
+        .padding(18)
+        .frame(width: 360)
+        .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct CustomActionEditorSheet: View {
+    @ObservedObject var engine: Engine
+    let profileID: String
+    let existing: CustomAction?
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var type: CustomActionType
+    @State private var text: String
+    @State private var appTarget: String
+    @State private var urlString: String
+    @State private var shortcutName: String
+    @State private var shellCommand: String
+    @StateObject private var recorder: ShortcutRecorderModel
+    @State private var validationMessage: String?
+
+    init(engine: Engine, profileID: String, existing: CustomAction?) {
+        self.engine = engine
+        self.profileID = profileID
+        self.existing = existing
+        _title = State(initialValue: existing?.title ?? "")
+        var t: CustomActionType = .key
+        var text = ""
+        var app = ""
+        var url = ""
+        var shortcut = ""
+        var shell = ""
+        var code: Int?
+        var flags: CGEventFlags = []
+        if let kind = existing?.kind {
+            switch kind {
+            case .key(let c, let f):
+                t = .key
+                code = c
+                flags = CGEventFlags(rawValue: f)
+            case .text(let s):
+                t = .text
+                text = s
+            case .openApp(let s):
+                t = .app
+                app = s
+            case .openURL(let s):
+                t = .url
+                url = s
+            case .runShortcut(let s):
+                t = .shortcut
+                shortcut = s
+            case .shell(let s):
+                t = .shell
+                shell = s
+            }
+        }
+        _type = State(initialValue: t)
+        _text = State(initialValue: text)
+        _appTarget = State(initialValue: app)
+        _urlString = State(initialValue: url)
+        _shortcutName = State(initialValue: shortcut)
+        _shellCommand = State(initialValue: shell)
+        let model = ShortcutRecorderModel()
+        model.code = code
+        model.flags = flags
+        _recorder = StateObject(wrappedValue: model)
+    }
+
+    private var draftKind: CustomActionKind? {
+        switch type {
+        case .key:
+            guard let code = recorder.code else { return nil }
+            return .key(code: code, flags: recorder.flags.rawValue)
+        case .text:
+            return text.isEmpty ? nil : .text(text)
+        case .app:
+            return appTarget.isEmpty ? nil : .openApp(appTarget)
+        case .url:
+            let s = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let u = URL(string: s), let scheme = u.scheme, !scheme.isEmpty else { return nil }
+            return .openURL(s)
+        case .shortcut:
+            let s = shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return s.isEmpty ? nil : .runShortcut(s)
+        case .shell:
+            return shellCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : .shell(shellCommand)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(existing == nil ? "新增自定义动作" : "编辑自定义动作")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.92))
+            TextField("标题（留空则使用类型名）", text: $title)
+                .textFieldStyle(.roundedBorder)
+            Picker("类型", selection: $type) {
+                ForEach(CustomActionType.allCases, id: \.self) { t in
+                    Text(t.title).tag(t)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: type) { _, _ in
+                recorder.stop()
+                validationMessage = nil
+            }
+            fieldView
+            if let validationMessage {
+                Text(validationMessage)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.orange)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                PressButton(title: "取消") { dismiss() }
+                PressButton(title: "保存") { save() }
+            }
+        }
+        .padding(18)
+        .frame(width: 490)
+        .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+        .preferredColorScheme(.dark)
+        .onDisappear { recorder.stop() }
+    }
+
+    @ViewBuilder
+    private var fieldView: some View {
+        switch type {
+        case .key:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(recorder.isRecording ? "请按下按键组合…" : recorder.display)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(recorder.code == nil ? Color.white.opacity(0.35) : Color.white.opacity(0.9))
+                    Spacer()
+                    PressButton(title: recorder.isRecording ? "取消录制" : "录制") {
+                        if recorder.isRecording { recorder.stop() } else { recorder.start() }
+                    }
+                }
+                Text("点击「录制」后按下任意按键组合；Esc 取消录制")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.3))
+            }
+        case .text:
+            codeEditor($text, placeholder: "要输入的文本…")
+        case .app:
+            HStack(spacing: 8) {
+                Text(appTarget.isEmpty ? "未选择 App" : AppName.display(appTarget))
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.white.opacity(appTarget.isEmpty ? 0.35 : 0.8))
+                    .lineLimit(1)
+                Spacer()
+                PressButton(title: "选择 App…") { chooseApp() }
+            }
+        case .url:
+            TextField("https://example.com", text: $urlString)
+                .textFieldStyle(.roundedBorder)
+        case .shortcut:
+            TextField("快捷指令名称（与「快捷指令」App 中一致）", text: $shortcutName)
+                .textFieldStyle(.roundedBorder)
+        case .shell:
+            codeEditor($shellCommand, placeholder: "例如：open -a Terminal /tmp")
+        }
+    }
+
+    private func codeEditor(_ text: Binding<String>, placeholder: String) -> some View {
+        ZStack(alignment: .topLeading) {
+            TextEditor(text: text)
+                .font(.system(size: 11, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .padding(4)
+            if text.wrappedValue.isEmpty {
+                Text(placeholder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.25))
+                    .padding(.top, 9)
+                    .padding(.leading, 9)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(height: 110)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.1)))
+    }
+
+    private func chooseApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        if panel.runModal() == .OK, let url = panel.url {
+            appTarget = Bundle(url: url)?.bundleIdentifier ?? url.path
+        }
+    }
+
+    private func save() {
+        guard let kind = draftKind else {
+            validationMessage = "请先填写或选择该类型需要的内容"
+            return
+        }
+        recorder.stop()
+        if let existing {
+            engine.updateCustomAction(id: existing.id, title: title, kind: kind, in: profileID)
+        } else {
+            engine.addCustomAction(title: title, kind: kind, to: profileID)
+        }
+        dismiss()
     }
 }
 
 struct ControlPanelView: View {
     @ObservedObject var engine: Engine
+    @State private var profileEditor: ProfileEditorRequest?
+    @State private var customEditor: CustomActionEditorRequest?
 
     private var stickRows: [(String, String)] {
         [("左摇杆", "移动鼠标"), ("右摇杆", "滚动")]
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                header
+                enableRow
+                profilePanel
+                if engine.mode != .media { slidersPanel }
+                mappingPanel
+                customActionsPanel
+                appRulesPanel
+                if !engine.trusted { permissionPanel }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .sheet(item: $profileEditor) { req in
+            ProfileEditorSheet(engine: engine, request: req)
+        }
+        .sheet(item: $customEditor) { req in
+            CustomActionEditorSheet(engine: engine, profileID: req.profileID, existing: req.action)
+        }
+    }
 
-            // 开关
-            HStack(spacing: 12) {
-                PressToggle(title: "启用控制", isOn: engine.enabled) {
-                    engine.enabled.toggle()
-                    engine.lastActivity = Date()
-                    UserDefaults.standard.set(engine.enabled, forKey: "enabled")
+    private var enableRow: some View {
+        HStack(spacing: 12) {
+            PressToggle(title: "启用控制", isOn: engine.enabled) {
+                engine.enabled.toggle()
+                engine.lastActivity = Date()
+                UserDefaults.standard.set(engine.enabled, forKey: "enabled")
+            }
+            Spacer()
+            HStack(spacing: 5) {
+                Circle().fill(engine.enabled ? Color.green : Color.gray)
+                    .frame(width: 6, height: 6)
+                Text(engine.lastAction)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.45))
+            }
+            Text("⌃⌥⌘G 切换")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.3))
+        }
+        .padding(12)
+        .background(panel())
+    }
+
+    @ViewBuilder
+    private var profilePanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("配置")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(1.2)
+                    .foregroundStyle(Color.white.opacity(0.38))
+                Spacer()
+                PressToggle(title: "悬浮球", isOn: engine.showHUD, compact: true) {
+                    engine.showHUD.toggle()
+                    UserDefaults.standard.set(engine.showHUD, forKey: "showHUD")
+                }
+            }
+            HStack(spacing: 8) {
+                Picker("", selection: Binding(get: { engine.activeProfileID }, set: { engine.setProfile($0) })) {
+                    ForEach(engine.profiles) { p in
+                        Text(p.name).tag(p.id)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 240, alignment: .leading)
+                PressButton(title: "＋ 新建") {
+                    profileEditor = ProfileEditorRequest(mode: .new)
                 }
                 Spacer()
-                HStack(spacing: 5) {
-                    Circle().fill(engine.enabled ? Color.green : Color.gray)
-                        .frame(width: 6, height: 6)
-                    Text(engine.lastAction)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.45))
-                }
-                Text("⌃⌥⌘G 切换")
+            }
+            HStack(spacing: 6) {
+                Text("基础动作：\(engine.currentProfile.baseMode.title)")
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.3))
-            }
-            .padding(12)
-            .background(panel())
-
-            // 模式
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("控制模式")
-                        .font(.system(size: 10, weight: .semibold))
-                        .tracking(1.2)
-                        .foregroundStyle(Color.white.opacity(0.38))
-                    Spacer()
-                    PressToggle(title: "悬浮球", isOn: engine.showHUD, compact: true) {
-                        engine.showHUD.toggle()
-                        UserDefaults.standard.set(engine.showHUD, forKey: "showHUD")
+                    .foregroundStyle(Color.white.opacity(0.4))
+                Spacer()
+                PressButton(title: "重命名") {
+                    profileEditor = ProfileEditorRequest(mode: .rename(engine.activeProfileID))
+                }
+                PressButton(title: "复制") { engine.duplicateProfile(engine.activeProfileID) }
+                if !engine.currentProfile.isBuiltIn {
+                    PressButton(title: "删除", tint: Color(red: 1.0, green: 0.45, blue: 0.45)) {
+                        confirmDeleteProfile()
                     }
                 }
-                ModeSegment(current: engine.mode) { engine.setMode($0) }
-                Text("长按 Home 0.7 秒切换模式 · 暂停时长按 1.2 秒恢复")
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.3))
             }
-            .padding(12)
-            .background(panel())
+            Text("长按 Home 0.7 秒切换配置 · 暂停时长按 1.2 秒恢复")
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.3))
+        }
+        .padding(12)
+        .background(panel())
+    }
 
-            // 参数
-            if engine.mode != .media {
-                VStack(spacing: 9) {
-                    slider("指针速度", value: Binding(get: { engine.speed }, set: {
-                        engine.speed = $0; UserDefaults.standard.set($0, forKey: "speed") }), range: 2...36, unit: "px/帧", step: 1)
-                    slider("滚动速度", value: Binding(get: { engine.scrollSpeed }, set: {
-                        engine.scrollSpeed = $0; UserDefaults.standard.set($0, forKey: "scrollSpeed") }), range: 2...36, unit: "px/帧", step: 1)
-                    slider("摇杆死区", value: Binding(get: { engine.deadzone }, set: {
-                        engine.deadzone = $0; UserDefaults.standard.set($0, forKey: "deadzone") }), range: 0...0.4, unit: "", step: 0.02)
-                    slider("减速倍率", value: Binding(get: { engine.slowScale }, set: {
-                        engine.slowScale = ($0 * 100).rounded() / 100; UserDefaults.standard.set(engine.slowScale, forKey: "slowScale") }), range: 0.1...1.0, unit: "×", format: "%.2f", step: 0.05)
-                    slider("加速倍率", value: Binding(get: { engine.fastScale }, set: {
-                        engine.fastScale = ($0 * 100).rounded() / 100; UserDefaults.standard.set(engine.fastScale, forKey: "fastScale") }), range: 1.0...4.0, unit: "×", format: "%.2f", step: 0.1)
-                }
-                .padding(12)
-                .background(panel())
+    private var slidersPanel: some View {
+        VStack(spacing: 9) {
+            slider("指针速度", value: Binding(get: { engine.speed }, set: {
+                engine.speed = $0; UserDefaults.standard.set($0, forKey: "speed") }), range: 2...36, unit: "px/帧", step: 1)
+            slider("滚动速度", value: Binding(get: { engine.scrollSpeed }, set: {
+                engine.scrollSpeed = $0; UserDefaults.standard.set($0, forKey: "scrollSpeed") }), range: 2...36, unit: "px/帧", step: 1)
+            slider("摇杆死区", value: Binding(get: { engine.deadzone }, set: {
+                engine.deadzone = $0; UserDefaults.standard.set($0, forKey: "deadzone") }), range: 0...0.4, unit: "", step: 0.02)
+            slider("减速倍率", value: Binding(get: { engine.slowScale }, set: {
+                engine.slowScale = ($0 * 100).rounded() / 100; UserDefaults.standard.set(engine.slowScale, forKey: "slowScale") }), range: 0.1...1.0, unit: "×", format: "%.2f", step: 0.05)
+            slider("加速倍率", value: Binding(get: { engine.fastScale }, set: {
+                engine.fastScale = ($0 * 100).rounded() / 100; UserDefaults.standard.set(engine.fastScale, forKey: "fastScale") }), range: 1.0...4.0, unit: "×", format: "%.2f", step: 0.1)
+        }
+        .padding(12)
+        .background(panel())
+    }
+
+    private var mappingPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("当前映射 · \(engine.currentProfile.name)")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(1.2)
+                    .foregroundStyle(Color.white.opacity(0.38))
+                Spacer()
+                PressButton(title: "恢复默认") { engine.resetCurrentBindings() }
             }
-
-            // 映射
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("当前映射 · \(engine.mode.title)")
-                        .font(.system(size: 10, weight: .semibold))
-                        .tracking(1.2)
-                        .foregroundStyle(Color.white.opacity(0.38))
-                    Spacer()
-                    PressButton(title: "恢复默认") { engine.resetAllBindings() }
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(Array(stickRows.enumerated()), id: \.offset) { _, m in
-                            HStack(spacing: 8) {
-                                Text(m.0)
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Color.white.opacity(0.7))
-                                    .frame(width: 116, alignment: .leading)
-                                Text(m.1)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Color.white.opacity(0.4))
-                                Spacer()
-                            }
-                        }
-                        ForEach(engine.currentModeActions) { action in
-                            mappingRow(title: action.title, shortcut: action.shortcut,
-                                       trigger: engine.modeTrigger(for: action),
-                                       target: .mode(engine.mode, action.id))
-                        }
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(stickRows.enumerated()), id: \.offset) { _, m in
+                    HStack(spacing: 8) {
+                        Text(m.0)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color.white.opacity(0.7))
+                            .frame(width: 116, alignment: .leading)
+                        Text(m.1)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.white.opacity(0.4))
+                        Spacer()
                     }
                 }
-                .frame(minHeight: 160, maxHeight: .infinity)
-                Text("点「修改」后按下手柄按键即可更换；可直接按单键，或先按住 L3 / R3 再按另一个键作为组合键；冲突自动交换")
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.28))
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(panel())
-
-            if !engine.trusted {
-                HStack(spacing: 10) {
-                    Text("需要「辅助功能」权限才能注入鼠标和键盘事件")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.orange.opacity(0.9))
-                    Spacer()
-                    PressButton(title: "去授权", tint: .orange) { engine.openAccessibilitySettings() }
+                ForEach(engine.currentModeActions) { action in
+                    mappingRow(title: action.title, shortcut: action.shortcut,
+                               trigger: engine.trigger(for: action),
+                               target: .profile(engine.activeProfileID, action.id))
                 }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.orange.opacity(0.08))
-                    .overlay(RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(Color.orange.opacity(0.25))))
+            }
+            Text("点「修改」后按下手柄按键即可更换；可直接按单键，或先按住 L3 / R3 再按另一个键作为组合键；冲突自动交换")
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.28))
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(panel())
+    }
+
+    @ViewBuilder
+    private var customActionsPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("自定义动作")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(1.2)
+                    .foregroundStyle(Color.white.opacity(0.38))
+                Spacer()
+                PressButton(title: "＋ 新增动作") {
+                    customEditor = CustomActionEditorRequest(profileID: engine.activeProfileID, action: nil)
+                }
+            }
+            let list = engine.currentProfile.customActions
+            if list.isEmpty {
+                Text("把常用快捷键、文本、App、链接、快捷指令或 Shell 命令绑定到手柄按键。")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.3))
+            } else {
+                ForEach(list) { ca in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ca.title)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Color.white.opacity(0.78))
+                            Text("\(ca.kind.typeTitle) · \(ca.kind.summary)")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(Color.white.opacity(0.35))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        PressButton(title: "编辑") {
+                            customEditor = CustomActionEditorRequest(profileID: engine.activeProfileID, action: ca)
+                        }
+                        PressButton(title: "删除") {
+                            engine.removeCustomAction(id: ca.id, from: engine.activeProfileID)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.045)))
+                }
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .padding(12)
+        .background(panel())
+    }
+
+    @ViewBuilder
+    private var appRulesPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("按应用自动切换")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(1.2)
+                    .foregroundStyle(Color.white.opacity(0.38))
+                Spacer()
+                PressToggle(title: "启用", isOn: engine.autoSwitchProfiles, compact: true) {
+                    engine.setAutoSwitch(!engine.autoSwitchProfiles)
+                }
+            }
+            Text("进入关联应用时自动切到对应配置；未关联的应用不会改变当前配置。")
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.3))
+            let rules = engine.currentProfile.appBundleIDs
+            if rules.isEmpty {
+                Text("当前配置尚未关联应用")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.white.opacity(0.35))
+            } else {
+                ForEach(rules, id: \.self) { bundle in
+                    HStack(spacing: 8) {
+                        Image(systemName: "app.dashed")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.white.opacity(0.4))
+                        Text(AppName.display(bundle))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color.white.opacity(0.72))
+                            .lineLimit(1)
+                        Spacer()
+                        PressButton(title: "移除") {
+                            engine.removeAppRule(bundleID: bundle, from: engine.activeProfileID)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.045)))
+                }
+            }
+            HStack(spacing: 6) {
+                PressButton(title: "＋ 最近前台应用") {
+                    if let bundle = engine.lastExternalAppBundleID {
+                        engine.addAppRule(bundleID: bundle, to: engine.activeProfileID)
+                    }
+                }
+                PressButton(title: "选择 App…") { chooseAppForRule() }
+                Spacer()
+                if let bundle = engine.lastExternalAppBundleID {
+                    Text("最近：\(AppName.display(bundle))")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.3))
+                        .lineLimit(1)
+                }
+            }
+            Text("一个 App 只能关联一个配置；添加到当前配置会从其他配置移除。")
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.28))
+        }
+        .padding(12)
+        .background(panel())
+    }
+
+    private var permissionPanel: some View {
+        HStack(spacing: 10) {
+            Text("需要「辅助功能」权限才能注入鼠标和键盘事件")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.orange.opacity(0.9))
+            Spacer()
+            PressButton(title: "去授权", tint: .orange) { engine.openAccessibilitySettings() }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12)
+            .fill(Color.orange.opacity(0.08))
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.orange.opacity(0.25))))
+    }
+
+    private func chooseAppForRule() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        if panel.runModal() == .OK, let url = panel.url {
+            let bundle = Bundle(url: url)?.bundleIdentifier ?? url.path
+            engine.addAppRule(bundleID: bundle, to: engine.activeProfileID)
+        }
+    }
+
+    private func confirmDeleteProfile() {
+        let p = engine.currentProfile
+        guard !p.isBuiltIn else { return }
+        let alert = NSAlert()
+        alert.messageText = "删除配置「\(p.name)」？"
+        alert.informativeText = "该配置的键位绑定和自定义动作会一并删除。"
+        alert.addButton(withTitle: "删除")
+        alert.addButton(withTitle: "取消")
+        alert.alertStyle = .warning
+        if alert.runModal() == .alertFirstButtonReturn {
+            engine.deleteProfile(p.id)
+        }
     }
 
     private func mappingRow(title: String, shortcut: String,
@@ -1619,6 +2618,7 @@ struct ControlPanelView: View {
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(Color.white.opacity(0.35))
                 .frame(width: 82, alignment: .leading)
+                .lineLimit(1)
             Spacer()
             if engine.capturing == target {
                 Text("请按手柄按键…")
@@ -1699,6 +2699,8 @@ struct ControlPanelView: View {
 
 // MARK: - 侧边栏 + 新版界面
 
+// MARK: - 侧边栏 + 新版界面
+
 private struct NavButton: View {
     let title: String
     let icon: String
@@ -1766,9 +2768,10 @@ private struct SidebarView: View {
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(engine.trusted ? Color.white.opacity(0.55) : Color.orange.opacity(0.9))
                 }
-                Text(engine.gameHolding ? "游戏直通" : (engine.enabled ? "运行中 · \(engine.mode.title)" : "已暂停"))
+                Text(engine.gameHolding ? "游戏直通" : (engine.enabled ? "运行中 · \(engine.currentProfile.name)" : "已暂停"))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Color.white.opacity(0.4))
+                    .lineLimit(1)
                 Text("⌃⌥⌘G 切换")
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(Color.white.opacity(0.28))
@@ -2197,10 +3200,13 @@ struct FloatingBallView: View {
                         LinearGradient(colors: [accent, accent2],
                                        startPoint: .topLeading, endPoint: .bottomTrailing))
                     .shadow(color: accent.opacity(0.75), radius: 5)
-                Text(engine.mode.title)
+                Text(engine.currentProfile.name)
                     .font(.system(size: 15.5, weight: .semibold, design: .rounded))
                     .kerning(2.2)
                     .foregroundStyle(Color.white.opacity(0.95))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+                    .frame(maxWidth: 92)
                     .padding(.top, 5)
                 Text(actionText)
                     .font(.system(size: 8.5, weight: .medium, design: .monospaced))
@@ -2234,7 +3240,7 @@ struct FloatingBallView: View {
         .animation(.spring(response: 0.22, dampingFraction: 0.55), value: pulse)
         .shadow(color: accent.opacity(0.38), radius: 14, y: 3)
         .saturation(engine.enabled ? 1 : 0.25)
-        .animation(.easeInOut(duration: 0.4), value: engine.mode)
+        .animation(.easeInOut(duration: 0.4), value: engine.activeProfileID)
         .frame(width: 148, height: 148)
     }
 }
@@ -2354,14 +3360,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 
-    @objc private func selectModeAction(_ sender: NSMenuItem) {
-        if let m = PadMode(rawValue: sender.tag) { engine.setMode(m) }
+    @objc private func selectProfileAction(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { engine.setProfile(id) }
+    }
+
+    @objc private func toggleAutoSwitchAction() {
+        engine.setAutoSwitch(!engine.autoSwitchProfiles)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        let status = NSMenuItem(title: "\(engine.connected ? "已连接" : "未连接") · \(engine.mode.title)\(engine.enabled ? "" : " · 已暂停")\(engine.gameHolding ? " · 游戏直通" : "")",
+        let status = NSMenuItem(title: "\(engine.connected ? "已连接" : "未连接") · \(engine.currentProfile.name)\(engine.enabled ? "" : " · 已暂停")\(engine.gameHolding ? " · 游戏直通" : "")",
                                 action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
@@ -2371,17 +3381,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enable.state = engine.enabled ? .on : .off
         menu.addItem(enable)
 
-        let modeItem = NSMenuItem(title: "控制模式", action: nil, keyEquivalent: "")
-        let modeMenu = NSMenu()
-        for m in PadMode.allCases {
-            let mi = NSMenuItem(title: m.title, action: #selector(selectModeAction(_:)), keyEquivalent: "")
+        let profileItem = NSMenuItem(title: "配置", action: nil, keyEquivalent: "")
+        let profileMenu = NSMenu()
+        for p in engine.profiles {
+            let mi = NSMenuItem(title: p.name, action: #selector(selectProfileAction(_:)), keyEquivalent: "")
             mi.target = self
-            mi.tag = m.rawValue
-            mi.state = engine.mode == m ? .on : .off
-            modeMenu.addItem(mi)
+            mi.representedObject = p.id
+            mi.state = engine.activeProfileID == p.id ? .on : .off
+            profileMenu.addItem(mi)
         }
-        modeItem.submenu = modeMenu
-        menu.addItem(modeItem)
+        profileItem.submenu = profileMenu
+        menu.addItem(profileItem)
+
+        let autoSwitch = NSMenuItem(title: "按应用自动切换配置", action: #selector(toggleAutoSwitchAction), keyEquivalent: "")
+        autoSwitch.target = self
+        autoSwitch.state = engine.autoSwitchProfiles ? .on : .off
+        menu.addItem(autoSwitch)
 
         let hud = NSMenuItem(title: "悬浮球", action: #selector(toggleHUDAction), keyEquivalent: "")
         hud.target = self

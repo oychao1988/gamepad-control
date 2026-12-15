@@ -37,7 +37,7 @@ enum PadMode: Int, CaseIterable, Codable {
 }
 
 struct PadTrigger: Hashable, Codable {
-    var mods: [Int] = []   // 修饰键（L3=14 / R3=15），空 = 单键
+    var mods: [Int] = []   // 修饰键（M1=14 / M2=15），空 = 单键
     var button: Int = 0    // 主按键（1-15, 30/31=LT/RT, 101-104=十字键方向）
     init(mods: [Int] = [], button: Int = 0) { self.mods = mods; self.button = button }
     init(layer: Int, button: Int) { self.mods = layer == 0 ? [] : [layer]; self.button = button }
@@ -67,8 +67,8 @@ struct PadTrigger: Hashable, Codable {
         case 11: return "Back"
         case 12: return "Start"
         case 13: return "Home"
-        case 14: return "L3"
-        case 15: return "R3"
+        case 14: return "M1"
+        case 15: return "M2"
         case 30: return "LT"
         case 31: return "RT"
         case 101: return "↑"
@@ -218,8 +218,8 @@ enum ModeActions {
                 a("closeTab", "关闭标签", "⌘W", .key(13, .maskCommand), 11),
                 a("newTab", "新建标签", "⌘T", .key(17, .maskCommand), 12),
                 a("mission", "调度中心", "短按", .mission, 13),
-                a("pageUp", "PageUp", "L3 键", .key(116, []), 14),
-                a("pageDown", "PageDown", "R3 键", .key(121, []), 15),
+                a("pageUp", "PageUp", "M1 键", .key(116, []), 14),
+                a("pageDown", "PageDown", "M2 键", .key(121, []), 15),
                 a("leftClick", "左键", "左键", .mouseLeft, 30),
                 a("rightClick", "右键", "右键", .mouseRight, 31),
                 a("dUp", "方向上", "PageUp", .key(116, []), dirUp),
@@ -239,8 +239,8 @@ enum ModeActions {
                 a("brightDown", "亮度−", "F1", .media(3), 30),
                 a("brightUp", "亮度+", "F2", .media(2), 31),
                 a("missionHome", "调度中心", "短按", .mission, 13),
-                a("prevStick", "上一曲", "L3 键", .media(18), 14),
-                a("nextStick", "下一曲", "R3 键", .media(17), 15),
+                a("prevStick", "上一曲", "M1 键", .media(18), 14),
+                a("nextStick", "下一曲", "M2 键", .media(17), 15),
                 a("dUp", "方向上", "音量+", .media(0), dirUp),
                 a("dDown", "方向下", "音量−", .media(1), dirDown),
                 a("dLeft", "方向左", "上一曲", .media(18), dirLeft),
@@ -1015,7 +1015,7 @@ final class Engine: ObservableObject {
         }
     }
 
-    /// 在 tickQueue 上调用：读取下一个按键作为新触发器（单键，或按住 L3 / R3 再加一个键的组合）。
+    /// 在 tickQueue 上调用：读取下一个按键作为新触发器（单键，或按住 M1 / M2 再加一个键的组合）。
     private func handleCapture(_ s: PadState) {
         guard let target = capturing else { return }
         let added = s.buttons.subtracting(prevButtons)
@@ -1345,7 +1345,7 @@ final class Engine: ObservableObject {
             let capRemoved = prevButtons.subtracting(s.buttons)
             prevButtons = s.buttons
             // 只释放当前确实按着的模式动作（例如点「修改」的那个左键），
-            // 不把 L3/R3 的松开当成单击动作。
+            // 不把 M1/M2 的松开当成单击动作。
             for b in capRemoved where activeModeActions[b] != nil { release(b, map: actionMap) }
             prevHat = s.hat
             prevDirs = hatDirections(s.hat)
@@ -1359,7 +1359,7 @@ final class Engine: ObservableObject {
         if layerKey == 15 {
             r3Stick(s)
         } else if layerKey == 14 {
-            // L3 层：左摇杆照常移动光标，右摇杆横向滚动
+            // M1 层：左摇杆照常移动光标，右摇杆横向滚动
             moveMouse(s, horizontalOnly: true)
         } else {
             // 任何模式都保留光标移动（模式只换按键映射），右摇杆滚动
@@ -2468,7 +2468,7 @@ struct ControlPanelView: View {
                                target: .profile(engine.activeProfileID, action.id))
                 }
             }
-            Text("点「修改」后按下手柄按键即可更换；可直接按单键，或先按住 L3 / R3 再按另一个键作为组合键；冲突自动交换")
+            Text("点「修改」后按下手柄按键即可更换；可直接按单键，或先按住 M1 / M2 再按另一个键作为组合键；冲突自动交换")
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(Color.white.opacity(0.28))
         }
@@ -2959,7 +2959,7 @@ private struct TButtonGrid: View {
         1: "A", 2: "B", 4: "X", 5: "Y",
         7: "LB", 8: "RB", 9: "LT", 10: "RT",
         11: "BACK", 12: "START", 13: "HOME",
-        14: "L3", 15: "R3", 3: "?", 6: "?",
+        14: "M1", 15: "M2", 3: "?", 6: "?",
     ]
 
     var body: some View {

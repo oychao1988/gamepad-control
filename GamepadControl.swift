@@ -619,6 +619,7 @@ final class Engine: ObservableObject {
     @Published var lastExternalAppBundleID: String?
     @Published var lastAction = "—"
     @Published var lastActivity = Date()
+    @Published var batteryEstimatePercent: Int?
     // 测试器数据
     @Published var deviceName = "未检测到手柄"
     @Published var transport = "—"
@@ -633,6 +634,7 @@ final class Engine: ObservableObject {
     private var device: IOHIDDevice?
     private var hidThread: Thread?
     private var latest: [UInt8] = []      // 由 stateLock 保护
+    private var lastInputReportAt = Date.distantPast   // 由 stateLock 保护
     private let stateLock = NSLock()
     private let tickQueue = DispatchQueue(label: "local.oychao.gamepad.tick", qos: .userInteractive)
 
@@ -647,6 +649,11 @@ final class Engine: ObservableObject {
     private var homeLongFired = false
     private var lastReport: [UInt8] = []
     private var lastActivityPosted = Date.distantPast
+    private var batteryEstimateSeconds = 0.0
+    private var batteryEstimateCalibrated = false
+    private var batteryLastSample = Date()
+    private var batteryLastSave = Date()
+    private var batteryLastPublishedPercent: Int?
     private var frameCount = 0
     private var rateWindowStart = Date()
     private var prevUiSnap = PadState()
@@ -688,6 +695,12 @@ final class Engine: ObservableObject {
     private let src = CGEventSource(stateID: .hidSystemState)
     private let actionLock = NSLock()
 
+    private static let batteryCalibratedKey = "batteryEstimateCalibrated"
+    private static let batterySecondsKey = "batteryEstimateSeconds"
+    private static let batteryReferenceHours = 20.0
+    private static let batteryReportFreshness: TimeInterval = 2
+    private static let batterySampleInterval: TimeInterval = 1
+
     var mode: PadMode { currentProfile.baseMode }
 
     var currentProfile: ActionProfile {
@@ -704,6 +717,14 @@ final class Engine: ObservableObject {
         if let v = d.object(forKey: "fastScale") as? Double { fastScale = v }
         if let v = d.object(forKey: "showHUD") as? Bool { showHUD = v }
         if let v = d.object(forKey: "autoSwitchProfiles") as? Bool { autoSwitchProfiles = v }
+
+        if d.bool(forKey: Self.batteryCalibratedKey) {
+            batteryEstimateCalibrated = true
+            batteryEstimateSeconds = max(0, d.double(forKey: Self.batterySecondsKey))
+            let pct = Self.batteryPercent(seconds: batteryEstimateSeconds)
+            batteryEstimatePercent = pct
+            batteryLastPublishedPercent = pct
+        }
 
         if let data = d.string(forKey: "profiles")?.data(using: .utf8),
            let stored = try? JSONDecoder().decode([ActionProfile].self, from: data), !stored.isEmpty {
@@ -1250,6 +1271,7 @@ final class Engine: ObservableObject {
         stateLock.lock()
         latest = a
         frameCount += 1
+        lastInputReportAt = Date()
         stateLock.unlock()
         if a != lastReport {
             lastReport = a
@@ -1348,6 +1370,59 @@ final class Engine: ObservableObject {
         return s
     }
 
+    // MARK: 电量估算（按使用时长估算，不是真实读数）
+
+    private static func batteryPercent(seconds: Double) -> Int {
+        let remaining = 1 - seconds / (batteryReferenceHours * 3600)
+        // 加一个极小量，避免 20%/10% 等精确边界因浮点误差向下少 1。
+        return max(0, min(100, Int((remaining * 100 + 1e-9).rounded(.down))))
+    }
+
+    /// 每约一秒累计一次；只有本 App 正在运行且最近 2 秒内收到手柄输入上报时才计时。
+    private func updateBatteryEstimate(now: Date) {
+        let elapsed = now.timeIntervalSince(batteryLastSample)
+        guard elapsed >= Self.batterySampleInterval else { return }
+        let delta = min(elapsed, 2)
+        batteryLastSample = now
+        guard batteryEstimateCalibrated else { return }
+        stateLock.lock()
+        let reportAge = now.timeIntervalSince(lastInputReportAt)
+        stateLock.unlock()
+        guard reportAge <= Self.batteryReportFreshness else { return }
+        batteryEstimateSeconds += delta
+        let pct = Self.batteryPercent(seconds: batteryEstimateSeconds)
+        if pct != batteryLastPublishedPercent {
+            batteryLastPublishedPercent = pct
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.batteryEstimatePercent != pct else { return }
+                self.batteryEstimatePercent = pct
+            }
+        }
+        if now.timeIntervalSince(batteryLastSave) >= 60 {
+            batteryLastSave = now
+            UserDefaults.standard.set(batteryEstimateSeconds, forKey: Self.batterySecondsKey)
+        }
+    }
+
+    /// 用户充满电后调用：从 100% 重新开始估算。
+    func resetBatteryEstimate() {
+        tickQueue.async { [weak self] in
+            guard let self else { return }
+            self.batteryEstimateCalibrated = true
+            self.batteryEstimateSeconds = 0
+            self.batteryLastSample = Date()
+            self.batteryLastSave = Date()
+            self.batteryLastPublishedPercent = 100
+            let d = UserDefaults.standard
+            d.set(true, forKey: Self.batteryCalibratedKey)
+            d.set(0.0, forKey: Self.batterySecondsKey)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.batteryEstimatePercent != 100 else { return }
+                self.batteryEstimatePercent = 100
+            }
+        }
+    }
+
     private func tick() {
         let now = Date()
         if now.timeIntervalSince(lastCheck) > 1 {
@@ -1360,6 +1435,8 @@ final class Engine: ObservableObject {
                 }
             }
         }
+
+        updateBatteryEstimate(now: now)
 
         let s = state()
         publishTester(s, now: now)
@@ -2513,6 +2590,7 @@ struct ControlPanelView: View {
                     UserDefaults.standard.set(engine.showHUD, forKey: "showHUD")
                 }
             }
+            batteryEstimateRow
             HStack(spacing: 8) {
                 Picker("", selection: Binding(get: { engine.activeProfileID }, set: { engine.setProfile($0) })) {
                     ForEach(engine.profiles) { p in
@@ -2548,6 +2626,28 @@ struct ControlPanelView: View {
         }
         .padding(12)
         .background(panel())
+    }
+
+    private var batteryEstimateRow: some View {
+        HStack(spacing: 8) {
+            Text("电量估算")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.45))
+            if let pct = engine.batteryEstimatePercent {
+                Text("≈\(pct)%")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.8))
+            } else {
+                Text("未校准")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.35))
+            }
+            Spacer()
+            PressButton(title: "充满时重置") {
+                engine.resetBatteryEstimate()
+            }
+        }
+        .help("按使用时长和 20 小时参考续航估算，不是真实电量。充满电后点“充满时重置”从 100% 开始。低电仍以手柄灯效为最终提醒。")
     }
 
     private var slidersPanel: some View {
@@ -3228,6 +3328,360 @@ struct FloatingBallView: View {
     @State private var breathe = false
     @State private var pulse = false
     @State private var hovered = false
+    @State private var holdStart: Date?
+
+    // MARK: 输入反馈
+
+    private struct BallInput {
+        var buttons: [Int] = []
+        var lt: Double = 0
+        var rt: Double = 0
+        var leftStick: Double = 0
+        var rightStick: Double = 0
+        var hat = 15
+
+        var active: Bool {
+            !buttons.isEmpty || lt > 0.02 || rt > 0.02
+                || leftStick > 0.02 || rightStick > 0.02 || hat != 15
+        }
+
+        var holdsDigital: Bool { !buttons.isEmpty || hat != 15 }
+    }
+
+    private static let buttonLabels: [Int: String] = [
+        1: "A", 2: "B", 4: "X", 5: "Y", 7: "LB", 8: "RB",
+        11: "BACK", 12: "START", 13: "HOME", 14: "M1", 15: "M2",
+    ]
+
+    private func triggerLevel(_ raw: Int) -> Double {
+        guard raw > 10 else { return 0 }
+        return min(1, Double(raw - 10) / 245)
+    }
+
+    private func stickLevel(x: Int, y: Int) -> Double {
+        let dx = Double(x - 128) / 127
+        let dy = Double(y - 128) / 127
+        let magnitude = (dx * dx + dy * dy).squareRoot()
+        let deadband = 0.15
+        guard magnitude > deadband else { return 0 }
+        return min(1, (magnitude - deadband) / (1 - deadband))
+    }
+
+    private func ballInput(_ s: PadState) -> BallInput {
+        var input = BallInput()
+        // 3 / 6 是固件不上报的 Turbo 键；9 / 10 的力度改由 LT / RT 模拟量表达。
+        input.buttons = s.buttons
+            .filter { (1...15).contains($0) && $0 != 3 && $0 != 6 && $0 != 9 && $0 != 10 }
+            .sorted()
+        input.lt = triggerLevel(s.lt)
+        input.rt = triggerLevel(s.rt)
+        input.leftStick = stickLevel(x: s.lx, y: s.ly)
+        input.rightStick = stickLevel(x: s.rx, y: s.ry)
+        input.hat = s.hat
+        return input
+    }
+
+    /// 综合力度：扳机和摇杆取真实模拟量；数字按键没有压感，
+    /// 用按下键数和按住时长模拟“越按越满”的强度反馈。
+    private func strength(of input: BallInput, heldFor: TimeInterval) -> Double {
+        let ramp = 1 - exp(-max(0, heldFor) / 0.9)
+        let countBoost = input.buttons.isEmpty ? 0 : min(0.2, 0.1 * Double(input.buttons.count - 1))
+        let digital = input.holdsDigital ? min(1, 0.45 + countBoost + 0.55 * ramp) : 0
+        return min(1, max(input.lt, input.rt, input.leftStick, input.rightStick, digital))
+    }
+
+    private func percent(_ value: Double) -> String {
+        "\(Int((min(1, max(0, value)) * 100).rounded()))%"
+    }
+
+    private func syncHoldStart(_ snapshot: PadState) {
+        let active = ballInput(snapshot).active
+        if active {
+            if holdStart == nil { holdStart = Date() }
+        } else if holdStart != nil {
+            holdStart = nil
+        }
+    }
+
+    private func chipItems(_ input: BallInput) -> [String] {
+        var items: [String] = []
+        if input.lt > 0.02 { items.append("LT \(percent(input.lt))") }
+        if input.rt > 0.02 { items.append("RT \(percent(input.rt))") }
+        for b in input.buttons {
+            if let name = Self.buttonLabels[b] { items.append(name) }
+        }
+        if input.hat != 15 { items.append("十字键") }
+        if input.leftStick > 0.08 { items.append("左摇 \(percent(input.leftStick))") }
+        if input.rightStick > 0.08 { items.append("右摇 \(percent(input.rightStick))") }
+        return items
+    }
+
+    private func chipText(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 6.5, weight: .semibold, design: .monospaced))
+            .foregroundStyle(Color.white.opacity(0.92))
+            .lineLimit(1)
+            .padding(.horizontal, 3.5)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.white.opacity(0.10)))
+            .overlay(Capsule().strokeBorder(accent.opacity(0.50), lineWidth: 0.6))
+    }
+
+    private func chips(_ input: BallInput) -> some View {
+        let items = chipItems(input)
+        let shown = Array(items.prefix(2))
+        let extra = items.count - shown.count
+        return HStack(spacing: 2) {
+            ForEach(shown.indices, id: \.self) { idx in
+                chipText(shown[idx])
+            }
+            if extra > 0 {
+                Text("+\(extra)")
+                    .font(.system(size: 6.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.70))
+            }
+        }
+        .frame(maxWidth: 84)
+        .opacity(items.isEmpty ? 0 : 1)
+        .animation(.easeOut(duration: 0.15), value: items.count)
+    }
+
+    @ViewBuilder
+    private func statusView(input: BallInput, level: Double) -> some View {
+        if input.active {
+            HStack(spacing: 3) {
+                Text("按住")
+                    .foregroundStyle(Color.white.opacity(0.72))
+                Text("·")
+                    .foregroundStyle(Color.white.opacity(0.30))
+                Text("力度 \(percent(level))")
+                    .foregroundStyle(accent)
+                    .shadow(color: accent.opacity(0.60), radius: 3)
+            }
+            .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+            .lineLimit(1)
+            .fixedSize()
+        } else {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(engine.enabled ? accent : Color.white.opacity(0.3))
+                    .frame(width: 3.5, height: 3.5)
+                Text(engine.enabled ? "运行中" : "已暂停")
+                    .font(.system(size: 7.5, weight: .medium, design: .monospaced))
+                    .kerning(1)
+                    .foregroundStyle(Color.white.opacity(0.45))
+            }
+        }
+    }
+
+    private func orbContent(input: BallInput, level: Double) -> some View {
+        ZStack {
+            VStack(spacing: 0) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(
+                        LinearGradient(colors: [accent, accent2],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .shadow(color: accent.opacity(0.75), radius: 5)
+                    .scaleEffect(1 + 0.10 * CGFloat(level))
+                Text(engine.currentProfile.name)
+                    .font(.system(size: 15.5, weight: .semibold, design: .rounded))
+                    .kerning(2.2)
+                    .foregroundStyle(Color.white.opacity(0.95))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+                    .frame(maxWidth: 92)
+                    .padding(.top, 4)
+                Text(actionText)
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(accent.opacity(0.88))
+                    .lineLimit(1)
+                    .frame(width: 76)
+                    .padding(.top, 2)
+                statusView(input: input, level: level)
+                    .padding(.top, 4)
+            }
+            .offset(y: -11)
+            VStack {
+                Spacer(minLength: 0)
+                chips(input)
+                    .padding(.bottom, 17)
+            }
+        }
+        .frame(width: 116, height: 116)
+    }
+
+    private func liquid(level: Double) -> some View {
+        GeometryReader { geo in
+            let h = geo.size.height
+            let fill = h * CGFloat(max(0, min(1, level)))
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                LinearGradient(colors: [accent.opacity(0.35), accent2.opacity(0.12)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: fill)
+                    .overlay(alignment: .top) {
+                        Rectangle()
+                            .fill(accent.opacity(0.70))
+                            .frame(height: 1)
+                            .blur(radius: 1)
+                    }
+            }
+            .frame(width: geo.size.width, height: h, alignment: .bottom)
+        }
+        .blur(radius: 2)
+        .opacity(level > 0.01 ? 0.75 : 0)
+    }
+
+    private func orbBody(level: Double) -> some View {
+        ZStack {
+            // 深色玻璃底
+            Circle().fill(
+                LinearGradient(
+                    colors: [Color(red: 0.15, green: 0.17, blue: 0.24),
+                             Color(red: 0.04, green: 0.045, blue: 0.07)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
+            )
+            // 左上玻璃高光
+            Circle().fill(
+                RadialGradient(colors: [Color.white.opacity(0.16), Color.clear],
+                               center: UnitPoint(x: 0.28, y: 0.20),
+                               startRadius: 0, endRadius: 78)
+            )
+            // 边缘暗角
+            Circle().fill(
+                RadialGradient(
+                    colors: [Color.clear, Color.black.opacity(0.55)],
+                    center: .center, startRadius: 34, endRadius: 74)
+            )
+            // 内核极光
+            Circle()
+                .fill(accent.opacity(0.26 + 0.30 * level))
+                .frame(width: 64, height: 64)
+                .blur(radius: 24)
+                .offset(x: 20, y: 34)
+                .blendMode(.plusLighter)
+            // 呼吸光
+            Circle()
+                .fill(accent.opacity(0.14 + 0.28 * level))
+                .blur(radius: 18)
+                .scaleEffect(breathe ? 1.08 : 0.92)
+                .animation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true), value: breathe)
+            // 压力液面
+            liquid(level: level)
+        }
+        .frame(width: 116, height: 116)
+        .clipShape(Circle())
+    }
+
+    private func mainRing(level: Double) -> some View {
+        Circle()
+            .trim(from: 0.0, to: 0.24)
+            .stroke(
+                AngularGradient(
+                    gradient: Gradient(colors: [accent.opacity(0), accent, accent2]),
+                    center: .center),
+                style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+            .padding(5)
+            .rotationEffect(.degrees(spin ? 360 : 0))
+            .animation(.linear(duration: 10).repeatForever(autoreverses: false), value: spin)
+            .shadow(color: accent.opacity(0.85), radius: 4)
+            .opacity(0.55 + 0.45 * level)
+    }
+
+    private func secondaryRing(level: Double) -> some View {
+        Circle()
+            .trim(from: 0.52, to: 0.66)
+            .stroke(accent2, style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+            .padding(8)
+            .opacity(0.45 + 0.30 * level)
+            .rotationEffect(.degrees(orbit ? -360 : 0))
+            .animation(.linear(duration: 16).repeatForever(autoreverses: false), value: orbit)
+    }
+
+    private func specularEdge(level: Double) -> some View {
+        Circle()
+            .trim(from: 0.58, to: 0.86)
+            .stroke(Color.white.opacity(0.35),
+                    style: StrokeStyle(lineWidth: 1.1, lineCap: .round))
+            .padding(2)
+            .blur(radius: 0.4)
+            .opacity(0.75 + 0.25 * level)
+    }
+
+    private func pressureRing(level: Double) -> some View {
+        ZStack {
+            Circle()
+                .stroke(Color.white.opacity(0.07), lineWidth: 1.4)
+                .padding(2)
+            Circle()
+                .trim(from: 0, to: max(0.001, level))
+                .stroke(
+                    AngularGradient(gradient: Gradient(colors: [accent, accent2, accent]),
+                                    center: .center),
+                    style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .padding(2)
+                .shadow(color: accent.opacity(0.85), radius: 5)
+                .opacity(level > 0.01 ? 1 : 0)
+        }
+    }
+
+    private func pulseRing(index: Int, phase: Double, level: Double) -> some View {
+        let p = (phase + Double(index) * 0.5).truncatingRemainder(dividingBy: 1)
+        return Circle()
+            .stroke(accent.opacity((1 - p) * (0.18 + 0.32 * level)), lineWidth: 1.2)
+            .scaleEffect(CGFloat(0.86 + 0.26 * p))
+    }
+
+    private func pulseRings(level: Double, phase: Double, active: Bool) -> some View {
+        ZStack {
+            ForEach(0..<2, id: \.self) { index in
+                pulseRing(index: index, phase: phase, level: level)
+            }
+        }
+        .opacity(active ? 1 : 0)
+    }
+
+    private func orb(time: Date, input: BallInput, level: Double) -> some View {
+        let phase = time.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
+        return ZStack {
+            orbBody(level: level)
+            mainRing(level: level)
+            secondaryRing(level: level)
+            specularEdge(level: level)
+            pressureRing(level: level)
+            pulseRings(level: level, phase: phase, active: input.active)
+            orbContent(input: input, level: level)
+        }
+        .frame(width: 116, height: 116)
+        .scaleEffect(1 + 0.045 * CGFloat(level) + (pulse ? 0.015 : 0))
+        .overlay(
+            Circle().strokeBorder(
+                LinearGradient(colors: [Color.white.opacity(0.32),
+                                        Color.white.opacity(0.04),
+                                        Color.white.opacity(0.12)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                lineWidth: 0.8)
+        )
+        .shadow(color: accent.opacity(0.35 + 0.45 * level),
+                radius: CGFloat(13 + 8 * level), y: 3)
+        .saturation(engine.enabled ? 1 : 0.25)
+        .animation(.easeInOut(duration: 0.4), value: engine.activeProfileID)
+        .animation(.easeOut(duration: 0.22), value: input.active)
+        .animation(.spring(response: 0.22, dampingFraction: 0.55), value: pulse)
+        .frame(width: 148, height: 148)
+    }
+
+    private var orbLayer: some View {
+        let input = ballInput(engine.snapshot)
+        return TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !input.active)) { ctx in
+            let heldFor = holdStart.map { ctx.date.timeIntervalSince($0) } ?? 0
+            let level = strength(of: input, heldFor: heldFor)
+            orb(time: ctx.date, input: input, level: level)
+        }
+        .frame(width: 148, height: 148)
+    }
 
     private var accent: Color {
         switch engine.mode {
@@ -3260,19 +3714,72 @@ struct FloatingBallView: View {
         return engine.lastAction == "—" ? "待机" : engine.lastAction
     }
 
+    private var batteryText: String {
+        guard let pct = engine.batteryEstimatePercent else { return "未校准" }
+        return "≈\(pct)%"
+    }
+
+    private var batteryColor: Color {
+        guard let pct = engine.batteryEstimatePercent else { return Color.white.opacity(0.55) }
+        if pct < 20 { return Color(red: 1.0, green: 0.36, blue: 0.36) }
+        if pct < 50 { return Color(red: 1.0, green: 0.78, blue: 0.30) }
+        return Color(red: 0.36, green: 0.92, blue: 0.58)
+    }
+
+    private var batterySymbol: String {
+        guard let pct = engine.batteryEstimatePercent else { return "battery.100" }
+        switch pct {
+        case 88...: return "battery.100"
+        case 63...: return "battery.75"
+        case 38...: return "battery.50"
+        case 13...: return "battery.25"
+        default: return "battery.0"
+        }
+    }
+
+    private var batteryPill: some View {
+        HStack(spacing: 3) {
+            Image(systemName: batterySymbol)
+                .font(.system(size: 9, weight: .semibold))
+            Text(batteryText)
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+        }
+        .foregroundStyle(batteryColor)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(Color.black.opacity(0.55)))
+        .overlay(Capsule().strokeBorder(batteryColor.opacity(0.45), lineWidth: 0.7))
+        .help("电量按使用时间估算，不是真实读数；充满时请在控制面板或菜单栏重置。低电仍以手柄灯效为最终提醒。")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(engine.batteryEstimatePercent.map { "电量估算，约 \($0)%" } ?? "电量估算未校准")
+    }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
-            let idle = ctx.date.timeIntervalSince(engine.lastActivity) > 5 && !hovered
-            orb
-                .opacity(idle ? 0.35 : 1.0)
-                .scaleEffect(idle ? 0.95 : 1.0)
-                .animation(.easeInOut(duration: 1.4), value: idle)
-                .onHover { hovered = $0 }
+            let idle = ctx.date.timeIntervalSince(engine.lastActivity) > 5
+                && !hovered
+                && !ballInput(engine.snapshot).active
+            ZStack(alignment: .topTrailing) {
+                orbLayer
+                    .opacity(idle ? 0.35 : 1.0)
+                    .scaleEffect(idle ? 0.95 : 1.0)
+                batteryPill
+                    .padding(.top, 1)
+                    .padding(.trailing, 1)
+                    .opacity(idle ? 0.78 : 1.0)
+            }
+            .animation(.easeInOut(duration: 1.4), value: idle)
+            .onHover { hovered = $0 }
         }
         .onAppear {
             spin = true
             orbit = true
             breathe = true
+            syncHoldStart(engine.snapshot)
+        }
+        .onChange(of: engine.snapshot) { _, newSnapshot in
+            syncHoldStart(newSnapshot)
         }
         .onChange(of: engine.lastAction) { _, _ in
             pulse = true
@@ -3280,120 +3787,6 @@ struct FloatingBallView: View {
                 pulse = false
             }
         }
-    }
-
-    private var orb: some View {
-        ZStack {
-            // 深色玻璃底
-            Circle().fill(
-                LinearGradient(
-                    colors: [Color(red: 0.14, green: 0.16, blue: 0.22),
-                             Color(red: 0.045, green: 0.05, blue: 0.075)],
-                    startPoint: .topLeading, endPoint: .bottomTrailing)
-            )
-            // 边缘暗角
-            Circle().fill(
-                RadialGradient(
-                    colors: [Color.clear, Color.black.opacity(0.55)],
-                    center: .center, startRadius: 34, endRadius: 74)
-            )
-
-            // 内核极光
-            Circle()
-                .fill(accent.opacity(0.30))
-                .frame(width: 64, height: 64)
-                .blur(radius: 24)
-                .offset(x: 20, y: 34)
-                .blendMode(.plusLighter)
-
-            // 呼吸光
-            Circle()
-                .fill(accent.opacity(0.18))
-                .blur(radius: 18)
-                .scaleEffect(breathe ? 1.08 : 0.92)
-                .animation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true), value: breathe)
-
-            // 主环：一段流光
-            Circle()
-                .trim(from: 0.0, to: 0.24)
-                .stroke(
-                    AngularGradient(
-                        gradient: Gradient(colors: [accent.opacity(0), accent, accent2]),
-                        center: .center),
-                    style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                .padding(5)
-                .rotationEffect(.degrees(spin ? 360 : 0))
-                .animation(.linear(duration: 10).repeatForever(autoreverses: false), value: spin)
-                .shadow(color: accent.opacity(0.85), radius: 4)
-
-            // 副环：反向更慢
-            Circle()
-                .trim(from: 0.52, to: 0.66)
-                .stroke(accent2,
-                        style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
-                .padding(8)
-                .opacity(0.6)
-                .rotationEffect(.degrees(orbit ? -360 : 0))
-                .animation(.linear(duration: 16).repeatForever(autoreverses: false), value: orbit)
-
-            // 玻璃边缘高光
-            Circle()
-                .trim(from: 0.58, to: 0.86)
-                .stroke(Color.white.opacity(0.35),
-                        style: StrokeStyle(lineWidth: 1.1, lineCap: .round))
-                .padding(2)
-                .blur(radius: 0.4)
-
-            // 内容
-            VStack(spacing: 0) {
-                Image(systemName: icon)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(
-                        LinearGradient(colors: [accent, accent2],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .shadow(color: accent.opacity(0.75), radius: 5)
-                Text(engine.currentProfile.name)
-                    .font(.system(size: 15.5, weight: .semibold, design: .rounded))
-                    .kerning(2.2)
-                    .foregroundStyle(Color.white.opacity(0.95))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.55)
-                    .frame(maxWidth: 92)
-                    .padding(.top, 5)
-                Text(actionText)
-                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(accent.opacity(0.88))
-                    .lineLimit(1)
-                    .frame(width: 70)
-                    .padding(.top, 2)
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(engine.enabled ? accent : Color.white.opacity(0.3))
-                        .frame(width: 3.5, height: 3.5)
-                    Text(engine.enabled ? "运行中" : "已暂停")
-                        .font(.system(size: 7.5, weight: .medium, design: .monospaced))
-                        .kerning(1)
-                        .foregroundStyle(Color.white.opacity(0.45))
-                }
-                .padding(.top, 6)
-            }
-        }
-        .frame(width: 116, height: 116)
-        .clipShape(Circle())
-        .overlay(
-            Circle().strokeBorder(
-                LinearGradient(colors: [Color.white.opacity(0.30),
-                                        Color.white.opacity(0.04),
-                                        Color.white.opacity(0.10)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                lineWidth: 0.8)
-        )
-        .scaleEffect(pulse ? 1.035 : 1.0)
-        .animation(.spring(response: 0.22, dampingFraction: 0.55), value: pulse)
-        .shadow(color: accent.opacity(0.38), radius: 14, y: 3)
-        .saturation(engine.enabled ? 1 : 0.25)
-        .animation(.easeInOut(duration: 0.4), value: engine.activeProfileID)
-        .frame(width: 148, height: 148)
     }
 }
 
@@ -3516,6 +3909,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(engine.showHUD, forKey: "showHUD")
     }
 
+    @objc private func resetBatteryEstimateAction() {
+        engine.resetBatteryEstimate()
+    }
+
     @objc private func quitAction() {
         NSApp.terminate(nil)
     }
@@ -3572,6 +3969,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hud.target = self
         hud.state = engine.showHUD ? .on : .off
         menu.addItem(hud)
+
+        let resetBattery = NSMenuItem(title: "充满时重置电量估算", action: #selector(resetBatteryEstimateAction), keyEquivalent: "")
+        resetBattery.target = self
+        menu.addItem(resetBattery)
 
         menu.addItem(.separator())
 

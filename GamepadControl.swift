@@ -605,6 +605,19 @@ final class GameBridge {
 
 // MARK: - 引擎
 
+/// 悬浮球专用输入：只在有效按键/摇杆/扳机时更新，避免原始报文噪声触发 SwiftUI 重绘。
+final class HUDInputModel: ObservableObject {
+    @Published var snapshot = PadState()
+}
+
+/// 测试器高频数据，与 Engine 的低频界面状态分开，避免主窗口关闭后其视图树仍被高频刷新。
+final class TesterDataModel: ObservableObject {
+    @Published var snapshot = PadState()
+    @Published var rawBytes: [UInt8] = []
+    @Published var reportRate = 0
+    @Published var eventLog: [LogLine] = []
+}
+
 final class Engine: ObservableObject {
     @Published var connected = false
     @Published var trusted = AXIsProcessTrusted()
@@ -622,15 +635,12 @@ final class Engine: ObservableObject {
     @Published var profiles: [ActionProfile] = []
     @Published var lastExternalAppBundleID: String?
     @Published var lastAction = "—"
-    @Published var lastActivity = Date()
+    var lastActivity = Date()
     @Published var batteryEstimatePercent: Int?
-    // 测试器数据
     @Published var deviceName = "未检测到手柄"
     @Published var transport = "—"
-    @Published var snapshot = PadState()
-    @Published var rawBytes: [UInt8] = []
-    @Published var reportRate = 0
-    @Published var eventLog: [LogLine] = []
+    let hudInput = HUDInputModel()
+    let testerData = TesterDataModel()
     private var hud: HUDController?
 
     private let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -651,7 +661,6 @@ final class Engine: ObservableObject {
     private var lastCheck = Date()
     private var homeDownAt: Date?
     private var homeLongFired = false
-    private var lastReport: [UInt8] = []
     private var lastActivityPosted = Date.distantPast
     private var batteryEstimateSeconds = 0.0
     private var batteryEstimateCalibrated = false
@@ -660,8 +669,11 @@ final class Engine: ObservableObject {
     private var batteryLastPublishedPercent: Int?
     private var frameCount = 0
     private var rateWindowStart = Date()
-    private var prevUiSnap = PadState()
-    private var lastUiPublish = Date.distantPast
+    private var prevLogSnap = PadState()
+    private var lastRawPublish = Date.distantPast
+    private var lastSnapshotPublish = Date.distantPast
+    private var publishedHudSnapshot = PadState()
+    private var publishedTesterSnapshot = PadState()
     private let clockText: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
@@ -1245,23 +1257,27 @@ final class Engine: ObservableObject {
             self.connected = true
             self.deviceName = name
             self.transport = bus
-            self.eventLog.insert(LogLine(t: self.clockText.string(from: Date()), text: "已连接 · \(product)"), at: 0)
-            if self.eventLog.count > 30 { self.eventLog.removeLast(self.eventLog.count - 30) }
+            self.testerData.eventLog.insert(LogLine(t: self.clockText.string(from: Date()), text: "已连接 · \(product)"), at: 0)
+            if self.testerData.eventLog.count > 30 { self.testerData.eventLog.removeLast(self.testerData.eventLog.count - 30) }
         }
     }
 
     private func detach(_ dev: IOHIDDevice) {
         guard device == dev else { return }
         device = nil
+        stateLock.lock()
+        latest = []
+        stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.connected = false
             self.deviceName = "未检测到手柄"
             self.transport = "—"
-            self.snapshot = PadState()
-            self.rawBytes = []
-            self.eventLog.insert(LogLine(t: self.clockText.string(from: Date()), text: "已断开"), at: 0)
-            if self.eventLog.count > 30 { self.eventLog.removeLast(self.eventLog.count - 30) }
+            self.hudInput.snapshot = PadState()
+            self.testerData.snapshot = PadState()
+            self.testerData.rawBytes = []
+            self.testerData.eventLog.insert(LogLine(t: self.clockText.string(from: Date()), text: "已断开"), at: 0)
+            if self.testerData.eventLog.count > 30 { self.testerData.eventLog.removeLast(self.testerData.eventLog.count - 30) }
         }
         prevButtons = []
         prevHat = 15
@@ -1277,15 +1293,6 @@ final class Engine: ObservableObject {
         frameCount += 1
         lastInputReportAt = Date()
         stateLock.unlock()
-        if a != lastReport {
-            lastReport = a
-            // ingest 现在跑在 HID 线程上，UI 状态一律回主线程更新；0.05s 节流。
-            let now = Date()
-            if now.timeIntervalSince(lastActivityPosted) > 0.05 {
-                lastActivityPosted = now
-                DispatchQueue.main.async { [weak self] in self?.lastActivity = now }
-            }
-        }
     }
 
     /// 只在 tickQueue 里调用；去重后回到主线程刷新 UI。
@@ -1299,35 +1306,62 @@ final class Engine: ObservableObject {
             stateLock.unlock()
             rateWindowStart = now
             let r = Int(Double(n) / span)
-            DispatchQueue.main.async { [weak self] in self?.reportRate = r }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.testerData.reportRate != r else { return }
+                self.testerData.reportRate = r
+            }
         }
         var snap = raw
         snap.buttons.remove(30)
         snap.buttons.remove(31)
-        if snap != prevUiSnap {
+        if snap != prevLogSnap {
             var logs: [String] = []
-            for n in snap.buttons.subtracting(prevUiSnap.buttons).sorted() { logs.append("btn \(n)  ↓") }
-            for n in prevUiSnap.buttons.subtracting(snap.buttons).sorted() { logs.append("btn \(n)  ↑") }
-            if snap.hat != prevUiSnap.hat { logs.append("hat " + (snap.hat == 15 ? "—" : "\(snap.hat)")) }
-            prevUiSnap = snap
-            let stamp = clockText.string(from: Date())
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.snapshot = snap
-                for line in logs {
-                    self.eventLog.insert(LogLine(t: stamp, text: line), at: 0)
+            for n in snap.buttons.subtracting(prevLogSnap.buttons).sorted() { logs.append("btn \(n)  ↓") }
+            for n in prevLogSnap.buttons.subtracting(snap.buttons).sorted() { logs.append("btn \(n)  ↑") }
+            if snap.hat != prevLogSnap.hat { logs.append("hat " + (snap.hat == 15 ? "—" : "\(snap.hat)")) }
+            prevLogSnap = snap
+            if !logs.isEmpty {
+                let stamp = clockText.string(from: Date())
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    for line in logs {
+                        self.testerData.eventLog.insert(LogLine(t: stamp, text: line), at: 0)
+                    }
+                    if self.testerData.eventLog.count > 30 { self.testerData.eventLog.removeLast(self.testerData.eventLog.count - 30) }
                 }
-                if self.eventLog.count > 30 { self.eventLog.removeLast(self.eventLog.count - 30) }
             }
         }
-        if now.timeIntervalSince(lastUiPublish) >= 0.033 {
-            lastUiPublish = now
+
+        let hud = ballInput(snap)
+        let hudSnap = hud.active ? snap : PadState()
+        if hud.active && now.timeIntervalSince(lastActivityPosted) >= 0.25 {
+            lastActivityPosted = now
+            DispatchQueue.main.async { [weak self] in self?.lastActivity = now }
+        }
+
+        if now.timeIntervalSince(lastSnapshotPublish) >= 0.03 {
+            lastSnapshotPublish = now
+            let sendTester = snap != publishedTesterSnapshot
+            let sendHud = hudSnap != publishedHudSnapshot
+            if sendTester || sendHud {
+                publishedTesterSnapshot = snap
+                publishedHudSnapshot = hudSnap
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if sendTester { self.testerData.snapshot = snap }
+                    if sendHud { self.hudInput.snapshot = hudSnap }
+                }
+            }
+        }
+
+        if now.timeIntervalSince(lastRawPublish) >= 0.1 {
+            lastRawPublish = now
             stateLock.lock()
             let b = latest
             stateLock.unlock()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if self.rawBytes != b { self.rawBytes = b }
+                if self.testerData.rawBytes != b { self.testerData.rawBytes = b }
             }
         }
     }
@@ -3056,7 +3090,7 @@ struct RootView: View {
                     ControlPanelView(engine: engine)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 } else {
-                    ScrollView { TesterView(engine: engine) }
+                    ScrollView { TesterView(engine: engine, tester: engine.testerData) }
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
@@ -3271,6 +3305,7 @@ private struct TEventLog: View {
 
 struct TesterView: View {
     @ObservedObject var engine: Engine
+    @ObservedObject var tester: TesterDataModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -3293,7 +3328,7 @@ struct TesterView: View {
                 .padding(.horizontal, 9).padding(.vertical, 5)
                 .background(Capsule().fill(Color.white.opacity(0.05)))
                 .overlay(Capsule().strokeBorder(Color.white.opacity(0.07)))
-                Text("\(engine.reportRate) Hz")
+                Text("\(tester.reportRate) Hz")
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(Color.white.opacity(0.55))
                     .padding(.horizontal, 9).padding(.vertical, 5)
@@ -3303,19 +3338,19 @@ struct TesterView: View {
 
             HStack(alignment: .top, spacing: 12) {
                 VStack(spacing: 12) {
-                    TCard(title: "左摇杆") { TStick(x: engine.snapshot.lx, y: engine.snapshot.ly) }
-                    TCard(title: "右摇杆") { TStick(x: engine.snapshot.rx, y: engine.snapshot.ry) }
+                    TCard(title: "左摇杆") { TStick(x: tester.snapshot.lx, y: tester.snapshot.ly) }
+                    TCard(title: "右摇杆") { TStick(x: tester.snapshot.rx, y: tester.snapshot.ry) }
                 }
                 .frame(width: 172)
                 VStack(spacing: 12) {
-                    TCard(title: "十字键") { TDPad(hat: engine.snapshot.hat) }
-                    TCard(title: "扳机") { TTriggers(lt: engine.snapshot.lt, rt: engine.snapshot.rt) }
+                    TCard(title: "十字键") { TDPad(hat: tester.snapshot.hat) }
+                    TCard(title: "扳机") { TTriggers(lt: tester.snapshot.lt, rt: tester.snapshot.rt) }
                 }
                 .frame(width: 170)
                 VStack(spacing: 12) {
-                    TCard(title: "按键 1–15") { TButtonGrid(pressed: engine.snapshot.buttons) }
-                    TCard(title: "原始报文") { TRawHex(bytes: engine.rawBytes) }
-                    TCard(title: "事件") { TEventLog(lines: engine.eventLog) }
+                    TCard(title: "按键 1–15") { TButtonGrid(pressed: tester.snapshot.buttons) }
+                    TCard(title: "原始报文") { TRawHex(bytes: tester.rawBytes) }
+                    TCard(title: "事件") { TEventLog(lines: tester.eventLog) }
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -3326,40 +3361,68 @@ struct TesterView: View {
 
 // MARK: - 悬浮球
 
+private struct StickVector {
+    var dx: Double = 0
+    var dy: Double = 0
+    var magnitude: Double = 0
+
+    var active: Bool { magnitude > 0.08 }
+}
+
+private struct BallInput {
+    var buttons: [Int] = []
+    var lt: Double = 0
+    var rt: Double = 0
+    var left = StickVector()
+    var right = StickVector()
+    var hat = 15
+
+    var active: Bool {
+        !buttons.isEmpty || lt > 0.02 || rt > 0.02
+            || left.active || right.active || hat != 15
+    }
+
+    var holdsDigital: Bool { !buttons.isEmpty || hat != 15 }
+}
+
+private func triggerLevel(_ raw: Int) -> Double {
+    guard raw > 10 else { return 0 }
+    return min(1, Double(raw - 10) / 245)
+}
+
+private func stickVector(x: Int, y: Int) -> StickVector {
+    let dx = Double(x - 128) / 127
+    let dy = Double(y - 128) / 127
+    let magnitude = (dx * dx + dy * dy).squareRoot()
+    let deadband = 0.15
+    guard magnitude > deadband else { return StickVector() }
+    let level = min(1, (magnitude - deadband) / (1 - deadband))
+    let scale = level / magnitude
+    return StickVector(dx: dx * scale, dy: dy * scale, magnitude: level)
+}
+
+private func ballInput(_ s: PadState) -> BallInput {
+    var input = BallInput()
+    // 3 / 6 是固件不上报的 Turbo 键；9 / 10 的力度改由 LT / RT 模拟量表达。
+    input.buttons = s.buttons
+        .filter { (1...15).contains($0) && $0 != 3 && $0 != 6 && $0 != 9 && $0 != 10 }
+        .sorted()
+    input.lt = triggerLevel(s.lt)
+    input.rt = triggerLevel(s.rt)
+    input.left = stickVector(x: s.lx, y: s.ly)
+    input.right = stickVector(x: s.rx, y: s.ry)
+    input.hat = s.hat
+    return input
+}
+
 struct FloatingBallView: View {
     @ObservedObject var engine: Engine
-    @State private var spin = false
-    @State private var orbit = false
-    @State private var breathe = false
+    @ObservedObject var hudInput: HUDInputModel
     @State private var pulse = false
     @State private var hovered = false
     @State private var holdStart: Date?
 
     // MARK: 输入反馈
-
-    private struct StickVector {
-        var dx: Double = 0
-        var dy: Double = 0
-        var magnitude: Double = 0
-
-        var active: Bool { magnitude > 0.08 }
-    }
-
-    private struct BallInput {
-        var buttons: [Int] = []
-        var lt: Double = 0
-        var rt: Double = 0
-        var left = StickVector()
-        var right = StickVector()
-        var hat = 15
-
-        var active: Bool {
-            !buttons.isEmpty || lt > 0.02 || rt > 0.02
-                || left.active || right.active || hat != 15
-        }
-
-        var holdsDigital: Bool { !buttons.isEmpty || hat != 15 }
-    }
 
     private struct BallWave: Shape {
         var phase: Double
@@ -3391,36 +3454,6 @@ struct FloatingBallView: View {
         1: "A", 2: "B", 4: "X", 5: "Y", 7: "LB", 8: "RB",
         11: "BACK", 12: "START", 13: "HOME", 14: "M1", 15: "M2",
     ]
-
-    private func triggerLevel(_ raw: Int) -> Double {
-        guard raw > 10 else { return 0 }
-        return min(1, Double(raw - 10) / 245)
-    }
-
-    private func stickVector(x: Int, y: Int) -> StickVector {
-        let dx = Double(x - 128) / 127
-        let dy = Double(y - 128) / 127
-        let magnitude = (dx * dx + dy * dy).squareRoot()
-        let deadband = 0.15
-        guard magnitude > deadband else { return StickVector() }
-        let level = min(1, (magnitude - deadband) / (1 - deadband))
-        let scale = level / magnitude
-        return StickVector(dx: dx * scale, dy: dy * scale, magnitude: level)
-    }
-
-    private func ballInput(_ s: PadState) -> BallInput {
-        var input = BallInput()
-        // 3 / 6 是固件不上报的 Turbo 键；9 / 10 的力度改由 LT / RT 模拟量表达。
-        input.buttons = s.buttons
-            .filter { (1...15).contains($0) && $0 != 3 && $0 != 6 && $0 != 9 && $0 != 10 }
-            .sorted()
-        input.lt = triggerLevel(s.lt)
-        input.rt = triggerLevel(s.rt)
-        input.left = stickVector(x: s.lx, y: s.ly)
-        input.right = stickVector(x: s.rx, y: s.ry)
-        input.hat = s.hat
-        return input
-    }
 
     /// 综合力度：扳机和摇杆取真实模拟量；数字按键没有压感，
     /// 用按下键数和按住时长模拟“越按越满”的强度反馈。
@@ -3655,8 +3688,9 @@ struct FloatingBallView: View {
         .opacity(level > 0.01 ? 0.75 : 0)
     }
 
-    private func orbBody(level: Double, wavePhase: Double) -> some View {
-        ZStack {
+    private func orbBody(level: Double, wavePhase: Double, time: Double) -> some View {
+        let breathScale = 0.92 + 0.08 * (1 - cos(time * 2 * .pi / 5.2))
+        return ZStack {
             // 深色玻璃底
             Circle().fill(
                 LinearGradient(
@@ -3687,8 +3721,7 @@ struct FloatingBallView: View {
             Circle()
                 .fill(accent.opacity(0.14 + 0.28 * level))
                 .blur(radius: 18)
-                .scaleEffect(breathe ? 1.08 : 0.92)
-                .animation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true), value: breathe)
+                .scaleEffect(breathScale)
             // 压力液面
             liquid(level: level, phase: wavePhase)
         }
@@ -3696,7 +3729,7 @@ struct FloatingBallView: View {
         .clipShape(Circle())
     }
 
-    private func mainRing(level: Double) -> some View {
+    private func mainRing(level: Double, time: Double) -> some View {
         Circle()
             .trim(from: 0.0, to: 0.24)
             .stroke(
@@ -3705,20 +3738,18 @@ struct FloatingBallView: View {
                     center: .center),
                 style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
             .padding(5)
-            .rotationEffect(.degrees(spin ? 360 : 0))
-            .animation(.linear(duration: 10).repeatForever(autoreverses: false), value: spin)
+            .rotationEffect(.degrees((time * 36).truncatingRemainder(dividingBy: 360)))
             .shadow(color: accent.opacity(0.85), radius: 4)
             .opacity(0.55 + 0.45 * level)
     }
 
-    private func secondaryRing(level: Double) -> some View {
+    private func secondaryRing(level: Double, time: Double) -> some View {
         Circle()
             .trim(from: 0.52, to: 0.66)
             .stroke(accent2, style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
             .padding(8)
             .opacity(0.45 + 0.30 * level)
-            .rotationEffect(.degrees(orbit ? -360 : 0))
-            .animation(.linear(duration: 16).repeatForever(autoreverses: false), value: orbit)
+            .rotationEffect(.degrees(-(time * 22.5).truncatingRemainder(dividingBy: 360)))
     }
 
     private func specularEdge(level: Double) -> some View {
@@ -3766,12 +3797,15 @@ struct FloatingBallView: View {
     }
 
     private func orb(time: Date, input: BallInput, level: Double) -> some View {
-        let wavePhase = time.timeIntervalSinceReferenceDate * 2.4
+        // 静止时冻结装饰动画：光晕/光环/呼吸只在实际输入期间更新，
+        // 避免常驻 repeatForever 动画在空闲时持续驱动显示刷新。
+        let motionTime = input.active ? time.timeIntervalSinceReferenceDate : 0
+        let wavePhase = motionTime * 2.4
         let phase = wavePhase.truncatingRemainder(dividingBy: 1)
         return ZStack {
-            orbBody(level: level, wavePhase: wavePhase)
-            mainRing(level: level)
-            secondaryRing(level: level)
+            orbBody(level: level, wavePhase: wavePhase, time: motionTime)
+            mainRing(level: level, time: motionTime)
+            secondaryRing(level: level, time: motionTime)
             specularEdge(level: level)
             pressureRing(level: level)
             pulseRings(level: level, phase: phase, active: input.active)
@@ -3797,7 +3831,7 @@ struct FloatingBallView: View {
     }
 
     private var orbLayer: some View {
-        let input = ballInput(engine.snapshot)
+        let input = ballInput(hudInput.snapshot)
         return TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !input.active)) { ctx in
             let heldFor = holdStart.map { ctx.date.timeIntervalSince($0) } ?? 0
             let level = strength(of: input, heldFor: heldFor)
@@ -3897,7 +3931,7 @@ struct FloatingBallView: View {
         TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
             let idle = ctx.date.timeIntervalSince(engine.lastActivity) > 5
                 && !hovered
-                && !ballInput(engine.snapshot).active
+                && !ballInput(hudInput.snapshot).active
             ZStack(alignment: .topTrailing) {
                 Color.clear
                     .frame(width: 148, height: 148)
@@ -3919,12 +3953,9 @@ struct FloatingBallView: View {
             .onHover { hovered = $0 }
         }
         .onAppear {
-            spin = true
-            orbit = true
-            breathe = true
-            ingest(engine.snapshot)
+            ingest(hudInput.snapshot)
         }
-        .onChange(of: engine.snapshot) { _, newSnapshot in
+        .onChange(of: hudInput.snapshot) { _, newSnapshot in
             ingest(newSnapshot)
         }
         .onChange(of: engine.lastAction) { _, _ in
@@ -3941,7 +3972,7 @@ final class HUDController {
     private var cancellables: Set<AnyCancellable> = []
 
     func attach(engine: Engine) {
-        let host = NSHostingView(rootView: FloatingBallView(engine: engine))
+        let host = NSHostingView(rootView: FloatingBallView(engine: engine, hudInput: engine.hudInput))
         // 188 面板 = 148 内容 + 四周 20pt 透明留白，避免按住时的光晕被窗口裁成方框。
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 188, height: 188),
                         styleMask: [.borderless, .nonactivatingPanel],

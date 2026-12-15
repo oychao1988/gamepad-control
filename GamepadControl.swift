@@ -443,12 +443,17 @@ enum KeyName {
 
 /// 恒大之家页面在前台时会通过隐藏 iframe 定时访问本机 52839 端口。
 /// 收到 /game/on 后的几秒内暂停所有键鼠输出，把按键交还给网页自己的游戏手柄逻辑；
-/// 页面切到后台或发送 /game/off 后自动恢复。不需要用户手动暂停。
+/// 页面切到后台或发送 /game/off 后自动恢复。直通中长按 Home 可以收回控制，
+/// 此时 App 在响应里告诉网页「已接管」（state=2），让网页也暂停自己的手柄映射，
+/// 避免两边同时响应。再长按 Home 可交还给网页。
 final class GameBridge {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "local.oychao.gamepad.bridge", qos: .utility)
     private var leaseUntil = Date.distantPast
+    private var override = false     // 用户从网页手里收回了控制，等下一次交还或页面消失
+    private var lastPing = Date.distantPast
     private var listener: NWListener?
+    private let lease: TimeInterval = 4
 
     init() {
         startListener()
@@ -487,14 +492,26 @@ final class GameBridge {
             }
             let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
             let line = request.components(separatedBy: "\r\n").first ?? ""
-            let path = line.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+            let target = line.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+            let path = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? target
+            let wantsReport = target.contains("report=1")
             if path.hasPrefix("/game/off") {
-                self.clearLease()
+                self.pageEnded()
             } else if path.hasPrefix("/game/on") {
-                self.extendLease()
+                self.pagePing()
             }
-            let body = self.active() ? "1" : "0"
-            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            // state: 0 = 空闲；1 = 网页持有手柄（App 让出）；2 = App 已收回控制，网页应暂停手柄映射。
+            let state = self.stateCode()
+            let type: String
+            let body: String
+            if wantsReport {
+                type = "text/html; charset=utf-8"
+                body = "<!doctype html><meta charset=\"utf-8\"><script>parent.postMessage({type:'gamebridge',state:'\(state)'},'*')</script>"
+            } else {
+                type = "text/plain"
+                body = state
+            }
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\n"
                 + "Content-Length: \(body.utf8.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                 + body
             connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
@@ -503,22 +520,82 @@ final class GameBridge {
         }
     }
 
-    private func extendLease() {
-        lock.lock()
-        leaseUntil = Date().addingTimeInterval(4)
-        lock.unlock()
+    /// 页面心跳超过 4 秒没来，视为页面已经离开，租约和接管状态一起重置。
+    private func pruneLocked(_ now: Date) {
+        if now.timeIntervalSince(lastPing) > lease {
+            leaseUntil = .distantPast
+            override = false
+        }
     }
 
-    private func clearLease() {
+    private func pagePing() {
         lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        pruneLocked(now)
+        lastPing = now
+        // 接管期间保持 override，网页继续心跳只是为了维持「页面还在」的判断。
+        if !override { leaseUntil = now.addingTimeInterval(lease) }
+    }
+
+    private func pageEnded() {
+        lock.lock()
+        defer { lock.unlock() }
         leaseUntil = .distantPast
-        lock.unlock()
+        override = false
+        lastPing = .distantPast
+    }
+
+    private func stateCode() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        pruneLocked(now)
+        if override { return "2" }
+        return leaseUntil > now ? "1" : "0"
+    }
+
+    /// 供 8ms tick 使用的一次性快照，避免两次加锁之间状态变化。
+    func state() -> (holding: Bool, overriding: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        pruneLocked(now)
+        return (!override && leaseUntil > now, override)
     }
 
     func active() -> Bool {
+        state().holding
+    }
+
+    func overridingPage() -> Bool {
+        state().overriding
+    }
+
+    /// 直通中长按 Home 收回：只有网页确实还在持有手柄时才生效。
+    @discardableResult
+    func takeOverFromPage() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return leaseUntil > Date()
+        let now = Date()
+        pruneLocked(now)
+        guard leaseUntil > now else { return false }
+        override = true
+        leaseUntil = .distantPast
+        return true
+    }
+
+    /// 收回后再长按 Home，把控制交还给仍在线的网页。
+    @discardableResult
+    func handBackToPage() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        pruneLocked(now)
+        guard override else { return false }
+        override = false
+        leaseUntil = now.addingTimeInterval(lease)
+        return true
     }
 }
 
@@ -529,6 +606,7 @@ final class Engine: ObservableObject {
     @Published var trusted = AXIsProcessTrusted()
     @Published var enabled = true
     @Published var gameHolding = false
+    @Published var webOverride = false
     @Published var speed = 16.0
     @Published var scrollSpeed = 12.0
     @Published var deadzone = 0.15
@@ -779,6 +857,20 @@ final class Engine: ObservableObject {
         guard !profiles.isEmpty else { return }
         let idx = profiles.firstIndex(where: { $0.id == activeProfileID }) ?? 0
         setProfile(profiles[(idx + 1) % profiles.count].id)
+    }
+
+    /// 从菜单/控制面板收回网页直通时的手柄控制。
+    func takeOverFromWebPage() {
+        guard enabled, gameBridge.takeOverFromPage() else { return }
+        lastAction = "已收回手柄控制"
+        lastActivity = Date()
+    }
+
+    /// 把控制交还给仍在线的网页，恢复游戏直通。
+    func handBackToWebPage() {
+        guard gameBridge.handBackToPage() else { return }
+        lastAction = "交还网页 · 游戏直通"
+        lastActivity = Date()
     }
 
     func setAutoSwitch(_ on: Bool) {
@@ -1276,16 +1368,27 @@ final class Engine: ObservableObject {
         // 网页（恒大之家探索模式等）正在前台使用时，暂停所有键鼠输出。
         // 先释放已经按住的鼠标键/键盘键，再把当前按键状态同步给边沿检测，
         // 这样网页切走时不会把仍按着的键误判成一次新按下。
-        let holding = gameBridge.active()
+        let bridgeState = gameBridge.state()
+        let holding = bridgeState.holding
+        let overriding = bridgeState.overriding
         if holding != gameBridgeHeld {
             gameBridgeHeld = holding
             releaseAllHeld()
             if holding, capturing != nil {
                 DispatchQueue.main.async { [weak self] in self?.cancelCapture() }
             }
+            // 刚进入直通时如果 Home 已经按着，把它算作已消费，避免松手前又立刻被收回。
+            if holding, homeDown { homeLongFired = true }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.gameHolding != holding else { return }
                 self.gameHolding = holding
+                self.lastActivity = Date()
+            }
+        }
+        if overriding != webOverride {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.webOverride != overriding else { return }
+                self.webOverride = overriding
                 self.lastActivity = Date()
             }
         }
@@ -1293,14 +1396,31 @@ final class Engine: ObservableObject {
             prevButtons = s.buttons
             prevHat = s.hat
             prevDirs = hatDirections(s.hat)
-            homeDownAt = nil
-            homeLongFired = false
-            homeConsumed = false
+            // 游戏直通中网页不会处理 Home：长按 Home 0.7 秒把控制收回本 App。
+            if homeDown {
+                if homeDownAt == nil { homeDownAt = now }
+                if let t = homeDownAt, !homeLongFired, !homeConsumed, now.timeIntervalSince(t) > 0.7 {
+                    homeLongFired = true
+                    if enabled, gameBridge.takeOverFromPage() {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            self.lastAction = "已收回手柄控制"
+                            self.lastActivity = Date()
+                        }
+                    }
+                }
+            } else {
+                homeDownAt = nil
+                homeLongFired = false
+                homeConsumed = false
+            }
             return
         }
 
         // 控制已暂停：长按 Home 1.2 秒可重新启用（避免误点面板后只能用真鼠标）
         if !enabled {
+            // 暂停期间不能让网页继续以为 App 已接管，否则两边都不会输出。
+            if overriding { _ = gameBridge.handBackToPage() }
             if capturing != nil { DispatchQueue.main.async { [weak self] in self?.cancelCapture() } }
             releaseAllHeld()
             if homeDown {
@@ -1382,7 +1502,15 @@ final class Engine: ObservableObject {
                 if homeDownAt == nil { homeDownAt = now }
                 if let t = homeDownAt, !homeLongFired, now.timeIntervalSince(t) > 0.7 {
                     homeLongFired = true
-                    DispatchQueue.main.async { [weak self] in self?.cycleProfile() }
+                    if gameBridge.handBackToPage() {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            self.lastAction = "交还网页 · 游戏直通"
+                            self.lastActivity = Date()
+                        }
+                    } else {
+                        DispatchQueue.main.async { [weak self] in self?.cycleProfile() }
+                    }
                 }
             }
         } else {
@@ -2414,7 +2542,7 @@ struct ControlPanelView: View {
                     }
                 }
             }
-            Text("长按 Home 0.7 秒切换配置 · 暂停时长按 1.2 秒恢复")
+            Text("长按 Home 0.7 秒切换配置 / 直通中收回控制 · 再长按交还网页 · 暂停时长按 1.2 秒恢复")
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(Color.white.opacity(0.3))
         }
@@ -3127,6 +3255,7 @@ struct FloatingBallView: View {
 
     private var actionText: String {
         if engine.gameHolding { return "游戏直通" }
+        if engine.webOverride { return "已收回控制" }
         if !engine.enabled { return "已暂停 · 长按 Home 恢复" }
         return engine.lastAction == "—" ? "待机" : engine.lastAction
     }
@@ -3374,6 +3503,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine.lastActivity = Date()
     }
 
+    @objc private func takeOverFromWebAction() {
+        engine.takeOverFromWebPage()
+    }
+
+    @objc private func handBackToWebAction() {
+        engine.handBackToWebPage()
+    }
+
     @objc private func toggleHUDAction() {
         engine.showHUD.toggle()
         UserDefaults.standard.set(engine.showHUD, forKey: "showHUD")
@@ -3394,7 +3531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        let status = NSMenuItem(title: "\(engine.connected ? "已连接" : "未连接") · \(engine.currentProfile.name)\(engine.enabled ? "" : " · 已暂停")\(engine.gameHolding ? " · 游戏直通" : "")",
+        let status = NSMenuItem(title: "\(engine.connected ? "已连接" : "未连接") · \(engine.currentProfile.name)\(engine.enabled ? "" : " · 已暂停")\(engine.gameHolding ? " · 游戏直通" : (engine.webOverride ? " · 已收回控制" : ""))",
                                 action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
@@ -3403,6 +3540,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enable.target = self
         enable.state = engine.enabled ? .on : .off
         menu.addItem(enable)
+
+        if engine.gameHolding, engine.enabled {
+            let takeOver = NSMenuItem(title: "收回手柄控制（长按 Home）", action: #selector(takeOverFromWebAction), keyEquivalent: "")
+            takeOver.target = self
+            menu.addItem(takeOver)
+        } else if engine.webOverride {
+            let handBack = NSMenuItem(title: "交还网页（游戏直通）", action: #selector(handBackToWebAction), keyEquivalent: "")
+            handBack.target = self
+            menu.addItem(handBack)
+        }
 
         let profileItem = NSMenuItem(title: "配置", action: nil, keyEquivalent: "")
         let profileMenu = NSMenu()

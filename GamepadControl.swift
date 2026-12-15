@@ -81,7 +81,7 @@ struct PadTrigger: Hashable, Codable {
 }
 
 enum LayerAction: String, CaseIterable, Codable {
-    case copy, paste, cut, undo, selectAll, save
+    case copy, paste, cut, undo, selectAll, save, delete
     case spotlight, lockScreen, screenshot
     case prevApp, nextApp, inputSource, fullScreen
     case mission, spaceLeft, spaceRight, appWindows
@@ -94,6 +94,7 @@ enum LayerAction: String, CaseIterable, Codable {
         case .undo: return "撤销"
         case .selectAll: return "全选"
         case .save: return "保存"
+        case .delete: return "删除"
         case .spotlight: return "聚焦搜索"
         case .lockScreen: return "锁屏"
         case .screenshot: return "截图（框选）"
@@ -115,6 +116,7 @@ enum LayerAction: String, CaseIterable, Codable {
         case .undo: return "⌘Z"
         case .selectAll: return "⌘A"
         case .save: return "⌘S"
+        case .delete: return "⌫"
         case .spotlight: return "⌘Space"
         case .lockScreen: return "⌃⌘Q"
         case .screenshot: return "⌘⇧4"
@@ -136,6 +138,7 @@ enum LayerAction: String, CaseIterable, Codable {
         case .undo: return PadTrigger(mods: [14], button: 5)
         case .selectAll: return PadTrigger(mods: [14], button: 11)
         case .save: return PadTrigger(mods: [14], button: 12)
+        case .delete: return PadTrigger(mods: [14], button: 31)
         case .spotlight: return PadTrigger(mods: [14], button: 7)
         case .lockScreen: return PadTrigger(mods: [14], button: 8)
         case .screenshot: return PadTrigger(mods: [14], button: 13)
@@ -653,6 +656,9 @@ final class Engine: ObservableObject {
         if !profiles.contains(where: { $0.id == activeProfileID }) {
             activeProfileID = profiles.first?.id ?? ActionProfile.builtInID(.mouse)
         }
+        for i in profiles.indices {
+            Engine.fillMissingBindings(&profiles[i])
+        }
 
         rebuildActionMaps()
         saveProfiles()
@@ -735,6 +741,22 @@ final class Engine: ObservableObject {
             result[m] = dict
         }
         return result
+    }
+
+    /// 版本升级新增的动作补进已有配置；若默认键位已被占用则保持未绑定，避免覆盖用户设置。
+    private static func fillMissingBindings(_ p: inout ActionProfile) {
+        var used = Set(p.bindings.values.map {
+            PadTrigger(mods: $0.mods, button: $0.button)
+        }.filter { $0.button != 0 })
+        for a in p.actions where p.bindings[a.id] == nil {
+            let t = a.defaultTrigger
+            if t.button != 0, !used.contains(t) {
+                p.bindings[a.id] = StoredTrigger(mods: t.mods, button: t.button)
+                used.insert(t)
+            } else {
+                p.bindings[a.id] = StoredTrigger(mods: [], button: 0)
+            }
+        }
     }
 
     @objc private func toggle() {
@@ -1788,6 +1810,7 @@ final class Engine: ObservableObject {
         case .undo: key(6, flags: .maskCommand); action("撤销")
         case .selectAll: key(0, flags: .maskCommand); action("全选")
         case .save: key(1, flags: .maskCommand); action("保存")
+        case .delete: key(51); action("删除")
         case .spotlight: key(49, flags: .maskCommand); action("聚焦搜索")
         case .lockScreen: osaKey(12, ["control", "command"]); action("锁屏")
         case .screenshot: osaKey(21, ["command", "shift"]); action("截图")

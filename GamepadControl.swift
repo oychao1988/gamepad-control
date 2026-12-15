@@ -3353,6 +3353,32 @@ struct FloatingBallView: View {
         var holdsDigital: Bool { !buttons.isEmpty || hat != 15 }
     }
 
+    private struct BallWave: Shape {
+        var phase: Double
+        var level: Double
+
+        func path(in rect: CGRect) -> Path {
+            let clamped = min(1, max(0, level))
+            let base = rect.maxY - rect.height * CGFloat(clamped)
+            let amplitude = CGFloat(2.5 + 2.5 * clamped)
+            var path = Path()
+            path.move(to: CGPoint(x: rect.minX, y: base))
+            var x: CGFloat = 0
+            while x <= rect.width {
+                let t = Double(x / max(1, rect.width))
+                let y = base + CGFloat(sin(t * .pi * 2 + phase) * Double(amplitude))
+                path.addLine(to: CGPoint(x: x, y: y))
+                x += 2
+            }
+            let endY = base + CGFloat(sin(2 * .pi + phase) * Double(amplitude))
+            path.addLine(to: CGPoint(x: rect.maxX, y: endY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+            path.closeSubpath()
+            return path
+        }
+    }
+
     private static let buttonLabels: [Int: String] = [
         1: "A", 2: "B", 4: "X", 5: "Y", 7: "LB", 8: "RB",
         11: "BACK", 12: "START", 13: "HOME", 14: "M1", 15: "M2",
@@ -3428,8 +3454,9 @@ struct FloatingBallView: View {
             .lineLimit(1)
             .padding(.horizontal, 3.5)
             .padding(.vertical, 2)
-            .background(Capsule().fill(Color.white.opacity(0.10)))
-            .overlay(Capsule().strokeBorder(accent.opacity(0.50), lineWidth: 0.6))
+            .background(Capsule().fill(Color.black.opacity(0.28)))
+            .overlay(Capsule().strokeBorder(accent.opacity(0.55), lineWidth: 0.6))
+            .shadow(color: Color.black.opacity(0.25), radius: 2, y: 1)
     }
 
     private func chips(_ input: BallInput) -> some View {
@@ -3460,8 +3487,8 @@ struct FloatingBallView: View {
                 Text("·")
                     .foregroundStyle(Color.white.opacity(0.30))
                 Text("力度 \(percent(level))")
-                    .foregroundStyle(accent)
-                    .shadow(color: accent.opacity(0.60), radius: 3)
+                    .foregroundStyle(Color.white.opacity(0.95))
+                    .shadow(color: accent.opacity(0.85), radius: 3)
             }
             .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
             .lineLimit(1)
@@ -3499,7 +3526,8 @@ struct FloatingBallView: View {
                     .padding(.top, 4)
                 Text(actionText)
                     .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(accent.opacity(0.88))
+                    .foregroundStyle(level > 0.02 ? Color.white.opacity(0.92) : accent.opacity(0.88))
+                    .shadow(color: Color.black.opacity(level > 0.02 ? 0.35 : 0), radius: 2, y: 1)
                     .lineLimit(1)
                     .frame(width: 76)
                     .padding(.top, 2)
@@ -3516,29 +3544,19 @@ struct FloatingBallView: View {
         .frame(width: 116, height: 116)
     }
 
-    private func liquid(level: Double) -> some View {
-        GeometryReader { geo in
-            let h = geo.size.height
-            let fill = h * CGFloat(max(0, min(1, level)))
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                LinearGradient(colors: [accent.opacity(0.35), accent2.opacity(0.12)],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: fill)
-                    .overlay(alignment: .top) {
-                        Rectangle()
-                            .fill(accent.opacity(0.70))
-                            .frame(height: 1)
-                            .blur(radius: 1)
-                    }
-            }
-            .frame(width: geo.size.width, height: h, alignment: .bottom)
+    private func liquid(level: Double, phase: Double) -> some View {
+        ZStack {
+            BallWave(phase: phase, level: level)
+                .fill(LinearGradient(colors: [accent.opacity(0.38), accent2.opacity(0.10)],
+                                     startPoint: .top, endPoint: .bottom))
+            BallWave(phase: phase + 1.7, level: max(0, level - 0.05))
+                .fill(accent.opacity(0.16))
         }
-        .blur(radius: 2)
+        .blur(radius: 1.5)
         .opacity(level > 0.01 ? 0.75 : 0)
     }
 
-    private func orbBody(level: Double) -> some View {
+    private func orbBody(level: Double, wavePhase: Double) -> some View {
         ZStack {
             // 深色玻璃底
             Circle().fill(
@@ -3573,7 +3591,7 @@ struct FloatingBallView: View {
                 .scaleEffect(breathe ? 1.08 : 0.92)
                 .animation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true), value: breathe)
             // 压力液面
-            liquid(level: level)
+            liquid(level: level, phase: wavePhase)
         }
         .frame(width: 116, height: 116)
         .clipShape(Circle())
@@ -3649,9 +3667,10 @@ struct FloatingBallView: View {
     }
 
     private func orb(time: Date, input: BallInput, level: Double) -> some View {
-        let phase = time.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
+        let wavePhase = time.timeIntervalSinceReferenceDate * 2.4
+        let phase = wavePhase.truncatingRemainder(dividingBy: 1)
         return ZStack {
-            orbBody(level: level)
+            orbBody(level: level, wavePhase: wavePhase)
             mainRing(level: level)
             secondaryRing(level: level)
             specularEdge(level: level)

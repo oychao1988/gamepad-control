@@ -3337,17 +3337,25 @@ struct FloatingBallView: View {
 
     // MARK: 输入反馈
 
+    private struct StickVector {
+        var dx: Double = 0
+        var dy: Double = 0
+        var magnitude: Double = 0
+
+        var active: Bool { magnitude > 0.08 }
+    }
+
     private struct BallInput {
         var buttons: [Int] = []
         var lt: Double = 0
         var rt: Double = 0
-        var leftStick: Double = 0
-        var rightStick: Double = 0
+        var left = StickVector()
+        var right = StickVector()
         var hat = 15
 
         var active: Bool {
             !buttons.isEmpty || lt > 0.02 || rt > 0.02
-                || leftStick > 0.02 || rightStick > 0.02 || hat != 15
+                || left.active || right.active || hat != 15
         }
 
         var holdsDigital: Bool { !buttons.isEmpty || hat != 15 }
@@ -3389,13 +3397,15 @@ struct FloatingBallView: View {
         return min(1, Double(raw - 10) / 245)
     }
 
-    private func stickLevel(x: Int, y: Int) -> Double {
+    private func stickVector(x: Int, y: Int) -> StickVector {
         let dx = Double(x - 128) / 127
         let dy = Double(y - 128) / 127
         let magnitude = (dx * dx + dy * dy).squareRoot()
         let deadband = 0.15
-        guard magnitude > deadband else { return 0 }
-        return min(1, (magnitude - deadband) / (1 - deadband))
+        guard magnitude > deadband else { return StickVector() }
+        let level = min(1, (magnitude - deadband) / (1 - deadband))
+        let scale = level / magnitude
+        return StickVector(dx: dx * scale, dy: dy * scale, magnitude: level)
     }
 
     private func ballInput(_ s: PadState) -> BallInput {
@@ -3406,8 +3416,8 @@ struct FloatingBallView: View {
             .sorted()
         input.lt = triggerLevel(s.lt)
         input.rt = triggerLevel(s.rt)
-        input.leftStick = stickLevel(x: s.lx, y: s.ly)
-        input.rightStick = stickLevel(x: s.rx, y: s.ry)
+        input.left = stickVector(x: s.lx, y: s.ly)
+        input.right = stickVector(x: s.rx, y: s.ry)
         input.hat = s.hat
         return input
     }
@@ -3415,23 +3425,30 @@ struct FloatingBallView: View {
     /// 综合力度：扳机和摇杆取真实模拟量；数字按键没有压感，
     /// 用按下键数和按住时长模拟“越按越满”的强度反馈。
     private func strength(of input: BallInput, heldFor: TimeInterval) -> Double {
+        guard input.active else { return 0 }
         let ramp = 1 - exp(-max(0, heldFor) / 0.9)
         let countBoost = input.buttons.isEmpty ? 0 : min(0.2, 0.1 * Double(input.buttons.count - 1))
         let digital = input.holdsDigital ? min(1, 0.45 + countBoost + 0.55 * ramp) : 0
-        return min(1, max(input.lt, input.rt, input.leftStick, input.rightStick, digital))
+        let left = input.left.active ? input.left.magnitude : 0
+        let right = input.right.active ? input.right.magnitude : 0
+        return min(1, max(input.lt, input.rt, left, right, digital))
     }
 
     private func percent(_ value: Double) -> String {
         "\(Int((min(1, max(0, value)) * 100).rounded()))%"
     }
 
-    private func syncHoldStart(_ snapshot: PadState) {
-        let active = ballInput(snapshot).active
+    private func updateHoldStart(active: Bool) {
         if active {
             if holdStart == nil { holdStart = Date() }
         } else if holdStart != nil {
             holdStart = nil
         }
+    }
+
+    private func ingest(_ snapshot: PadState) {
+        let input = ballInput(snapshot)
+        updateHoldStart(active: input.active)
     }
 
     private func chipItems(_ input: BallInput) -> [String] {
@@ -3442,8 +3459,6 @@ struct FloatingBallView: View {
             if let name = Self.buttonLabels[b] { items.append(name) }
         }
         if input.hat != 15 { items.append("十字键") }
-        if input.leftStick > 0.08 { items.append("左摇 \(percent(input.leftStick))") }
-        if input.rightStick > 0.08 { items.append("右摇 \(percent(input.rightStick))") }
         return items
     }
 
@@ -3452,6 +3467,7 @@ struct FloatingBallView: View {
             .font(.system(size: 6.5, weight: .semibold, design: .monospaced))
             .foregroundStyle(Color.white.opacity(0.92))
             .lineLimit(1)
+            .minimumScaleFactor(0.82)
             .padding(.horizontal, 3.5)
             .padding(.vertical, 2)
             .background(Capsule().fill(Color.black.opacity(0.28)))
@@ -3473,40 +3489,124 @@ struct FloatingBallView: View {
                     .foregroundStyle(Color.white.opacity(0.70))
             }
         }
-        .frame(maxWidth: 84)
+        .frame(maxWidth: 94)
         .opacity(items.isEmpty ? 0 : 1)
         .animation(.easeOut(duration: 0.15), value: items.count)
     }
 
     @ViewBuilder
     private func statusView(input: BallInput, level: Double) -> some View {
-        if input.active {
-            HStack(spacing: 3) {
-                Text("按住")
-                    .foregroundStyle(Color.white.opacity(0.72))
-                Text("·")
-                    .foregroundStyle(Color.white.opacity(0.30))
-                Text("力度 \(percent(level))")
-                    .foregroundStyle(Color.white.opacity(0.95))
-                    .shadow(color: accent.opacity(0.85), radius: 3)
-            }
-            .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
-            .lineLimit(1)
-            .fixedSize()
-        } else {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(engine.enabled ? accent : Color.white.opacity(0.3))
-                    .frame(width: 3.5, height: 3.5)
-                Text(engine.enabled ? "运行中" : "已暂停")
-                    .font(.system(size: 7.5, weight: .medium, design: .monospaced))
-                    .kerning(1)
-                    .foregroundStyle(Color.white.opacity(0.45))
+        Group {
+            if input.active {
+                HStack(spacing: 3) {
+                    Text("按住")
+                        .foregroundStyle(Color.white.opacity(0.72))
+                    Text("·")
+                        .foregroundStyle(Color.white.opacity(0.30))
+                    Text("力度 \(percent(level))")
+                        .foregroundStyle(Color.white.opacity(0.95))
+                        .shadow(color: accent.opacity(0.85), radius: 3)
+                }
+                .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                .lineLimit(1)
+                .fixedSize()
+            } else {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(engine.enabled ? accent : Color.white.opacity(0.3))
+                        .frame(width: 3.5, height: 3.5)
+                    Text(engine.enabled ? "运行中" : "已暂停")
+                        .font(.system(size: 7.5, weight: .medium, design: .monospaced))
+                        .kerning(1)
+                        .foregroundStyle(Color.white.opacity(0.45))
+                }
             }
         }
+        .transaction { $0.animation = nil }
+    }
+
+    private func miniStick(vector: StickVector, tint: Color, label: String) -> some View {
+        let active = vector.active
+        let travel: CGFloat = 12
+        return VStack(spacing: 1) {
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color.black.opacity(0.30), Color.white.opacity(0.05)],
+                            center: .center, startRadius: 2, endRadius: 23)
+                    )
+                Circle()
+                    .strokeBorder(tint.opacity(active ? 0.70 : 0.22), lineWidth: 1)
+                Circle()
+                    .trim(from: 0, to: max(0.001, min(1, vector.magnitude)))
+                    .stroke(
+                        tint.opacity(active ? 0.95 : 0.30),
+                        style: StrokeStyle(lineWidth: 1.3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .padding(1.5)
+                    .opacity(active ? 1 : 0)
+                Rectangle()
+                    .fill(Color.white.opacity(0.12))
+                    .frame(width: 1, height: 28)
+                Rectangle()
+                    .fill(Color.white.opacity(0.12))
+                    .frame(width: 28, height: 1)
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.7)
+                    .frame(width: 26, height: 26)
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color.white.opacity(0.98), tint],
+                            center: UnitPoint(x: 0.30, y: 0.24),
+                            startRadius: 0, endRadius: 9)
+                    )
+                    .frame(width: 14, height: 14)
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.28), lineWidth: 0.6))
+                    .shadow(color: tint.opacity(active ? 0.95 : 0.30), radius: active ? 6 : 2)
+                    .offset(
+                        x: CGFloat(vector.dx) * travel,
+                        y: CGFloat(vector.dy) * travel
+                    )
+            }
+            .frame(width: 46, height: 46)
+            Text("\(label) \(percent(vector.magnitude))")
+                .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                .foregroundStyle(active ? tint : Color.white.opacity(0.42))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(width: 46)
     }
 
     private func orbContent(input: BallInput, level: Double) -> some View {
+        let showingSticks = input.left.active || input.right.active
+        return ZStack {
+            if showingSticks {
+                VStack(spacing: 2) {
+                    Text("\(engine.currentProfile.name) · \(actionText)")
+                        .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.78))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.55)
+                        .frame(width: 84)
+                    HStack(alignment: .top, spacing: 8) {
+                        miniStick(vector: input.left, tint: accent, label: "左")
+                        miniStick(vector: input.right, tint: accent2, label: "右")
+                    }
+                    statusView(input: input, level: level)
+                }
+                .offset(y: -1)
+            } else {
+                normalOrbContent(input: input, level: level)
+            }
+        }
+        .frame(width: 116, height: 116)
+        .transaction { $0.animation = nil }
+    }
+
+    private func normalOrbContent(input: BallInput, level: Double) -> some View {
         ZStack {
             VStack(spacing: 0) {
                 Image(systemName: icon)
@@ -3541,7 +3641,6 @@ struct FloatingBallView: View {
                     .padding(.bottom, 17)
             }
         }
-        .frame(width: 116, height: 116)
     }
 
     private func liquid(level: Double, phase: Double) -> some View {
@@ -3779,20 +3878,43 @@ struct FloatingBallView: View {
         .accessibilityLabel(engine.batteryEstimatePercent.map { "电量估算，约 \($0)%" } ?? "电量估算未校准")
     }
 
+    /// 球体阴影的外沿在窗口边界前柔和淡出，避免 188 面板把光晕裁成方形。
+    private var glowMask: some View {
+        RadialGradient(
+            stops: [
+                .init(color: .white, location: 0.0),
+                .init(color: .white, location: 0.87),
+                .init(color: .clear, location: 1.0),
+            ],
+            center: .center,
+            startRadius: 0,
+            endRadius: 94
+        )
+        .frame(width: 188, height: 188)
+    }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
             let idle = ctx.date.timeIntervalSince(engine.lastActivity) > 5
                 && !hovered
                 && !ballInput(engine.snapshot).active
             ZStack(alignment: .topTrailing) {
-                orbLayer
-                    .opacity(idle ? 0.35 : 1.0)
-                    .scaleEffect(idle ? 0.95 : 1.0)
+                Color.clear
+                    .frame(width: 148, height: 148)
+                    .overlay {
+                        orbLayer
+                            .frame(width: 188, height: 188)
+                            .mask(glowMask)
+                            .opacity(idle ? 0.35 : 1.0)
+                            .scaleEffect(idle ? 0.95 : 1.0)
+                    }
                 batteryPill
                     .padding(.top, 1)
                     .padding(.trailing, 1)
                     .opacity(idle ? 0.78 : 1.0)
             }
+            .frame(width: 148, height: 148)
+            .padding(20)
             .animation(.easeInOut(duration: 1.4), value: idle)
             .onHover { hovered = $0 }
         }
@@ -3800,10 +3922,10 @@ struct FloatingBallView: View {
             spin = true
             orbit = true
             breathe = true
-            syncHoldStart(engine.snapshot)
+            ingest(engine.snapshot)
         }
         .onChange(of: engine.snapshot) { _, newSnapshot in
-            syncHoldStart(newSnapshot)
+            ingest(newSnapshot)
         }
         .onChange(of: engine.lastAction) { _, _ in
             pulse = true
@@ -3820,7 +3942,8 @@ final class HUDController {
 
     func attach(engine: Engine) {
         let host = NSHostingView(rootView: FloatingBallView(engine: engine))
-        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 148, height: 148),
+        // 188 面板 = 148 内容 + 四周 20pt 透明留白，避免按住时的光晕被窗口裁成方框。
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 188, height: 188),
                         styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: false)
         p.isOpaque = false
@@ -3836,7 +3959,8 @@ final class HUDController {
         p.contentView = host
         if let screen = NSScreen.main {
             let vf = screen.visibleFrame
-            p.setFrameOrigin(NSPoint(x: vf.maxX - 148 - 24, y: vf.minY + 24))
+            // 保持原球体中心 (vf.maxX - 98, vf.minY + 98) 不变。
+            p.setFrameOrigin(NSPoint(x: vf.maxX - 188 - 4, y: vf.minY + 4))
         }
         panel = p
 

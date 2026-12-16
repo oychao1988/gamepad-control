@@ -8,6 +8,54 @@ import QuartzCore
 import Network
 import UniformTypeIdentifiers
 
+// MARK: - 诊断日志
+
+/// 只记录异常事件（输入循环断档、上报断档、网页接管），不做逐次操作记录。
+/// 写文件放在独立串行队列，避免在 8ms 输入循环里同步做磁盘 I/O。
+final class DiagnosticsLog {
+    static let shared = DiagnosticsLog()
+    private let queue = DispatchQueue(label: "local.oychao.gamepad.diagnostics", qos: .utility)
+    private let url: URL
+    private var handle: FileHandle? = nil
+    private let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    private init() {
+        let fm = FileManager.default
+        guard let library = fm.urls(for: .libraryDirectory, in: .userDomainMask).first else {
+            url = URL(fileURLWithPath: "/tmp/GamepadControl-diagnostics.log")
+            return
+        }
+        let dir = library.appendingPathComponent("Logs/GamepadControl", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        url = dir.appendingPathComponent("diagnostics.log")
+        // 超过 2MB 换新文件，旧文件只留一份，避免日志无限增长。
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? NSNumber, size.intValue > 2_000_000 {
+            let old = dir.appendingPathComponent("diagnostics.old.log")
+            try? fm.removeItem(at: old)
+            try? fm.moveItem(at: url, to: old)
+        }
+        if !fm.fileExists(atPath: url.path) {
+            fm.createFile(atPath: url.path, contents: nil)
+        }
+        handle = try? FileHandle(forWritingTo: url)
+        _ = try? handle?.seekToEnd()
+    }
+
+    func log(_ message: String) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.handle else { return }
+            let stamp = self.formatter.string(from: Date())
+            try? handle.write(contentsOf: Data("\(stamp) \(message)\n".utf8))
+        }
+    }
+}
+
 // MARK: - 手柄状态
 
 struct PadState: Equatable {
@@ -654,6 +702,9 @@ final class Engine: ObservableObject {
 
     private var timer: DispatchSourceTimer?
     private let gameBridge = GameBridge()
+    /// 防止 App Nap 与定时器合并：本 App 必须在后台持续以 8ms 节奏处理输入，
+    /// 否则系统会在其他 App 在前台时把 tick 延迟到几十上百毫秒，表现为光标间歇卡顿。
+    private var controlActivity: NSObjectProtocol?
     private var gameBridgeHeld = false
     private var prevButtons: Set<Int> = []
     private var prevHat = 15
@@ -681,6 +732,26 @@ final class Engine: ObservableObject {
         return f
     }()
     private var lastTick = CACurrentMediaTime()
+    /// 诊断：输入循环/上报是否出现断档（仅在异常时写日志）。
+    private var lastTickObserved = CACurrentMediaTime()
+    private var lastTickGapLog = CACurrentMediaTime()
+    private var lastHIDReportAt: Double?
+    private var lastHIDGapLog = CACurrentMediaTime()
+    /// 诊断：移动期间的细分时序（每 5 秒有移动才汇总一条）。
+    private var moveStatsStart = CACurrentMediaTime()
+    private var moveTickGapsMs: [Double] = []
+    private var moveTickWorkMaxMs = 0.0
+    private var moveLocMaxMs = 0.0
+    private var movePostMaxMs = 0.0
+    private var moveHIDAgeMaxMs = 0.0
+    private var moveDriftMaxPx = 0.0
+    private var moveEventCount = 0
+    private var moveResyncCount = 0
+    private var moveResyncMaxPx = 0.0
+    private var lastMoveAt = CACurrentMediaTime() - 1
+    private var lastCursorProbeAt = CACurrentMediaTime() - 1
+    private var cachedDisplayBounds: [CGRect] = []
+    private var lastDisplayRefresh = CACurrentMediaTime() - 1
     private var smoothVX = 0.0
     private var smoothVY = 0.0
     private var virtualCursor: CGPoint?
@@ -724,6 +795,11 @@ final class Engine: ObservableObject {
     }
 
     init() {
+        controlActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical],
+            reason: "手柄控制鼠标需要稳定的低延迟输入循环")
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        DiagnosticsLog.shared.log("启动 v\(version)，输入循环 8ms")
         let d = UserDefaults.standard
         if let v = d.object(forKey: "enabled") as? Bool { enabled = v }
         if let v = d.object(forKey: "speed") as? Double { speed = v }
@@ -786,6 +862,7 @@ final class Engine: ObservableObject {
     }
 
     deinit {
+        if let controlActivity { ProcessInfo.processInfo.endActivity(controlActivity) }
         NotificationCenter.default.removeObserver(self)
         if let appObserver { NSWorkspace.shared.notificationCenter.removeObserver(appObserver) }
     }
@@ -1241,6 +1318,7 @@ final class Engine: ObservableObject {
 
     private func attach(_ dev: IOHIDDevice) {
         device = dev
+        lastHIDReportAt = nil
         IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone))
         IOHIDDeviceRegisterInputReportCallback(dev, buf, 64, { ctx, _, _, _, _, report, len in
             guard let ctx else { return }
@@ -1252,6 +1330,7 @@ final class Engine: ObservableObject {
         let vid = IOHIDDeviceGetProperty(dev, kIOHIDVendorIDKey as CFString) as? Int ?? 0
         let pid = IOHIDDeviceGetProperty(dev, kIOHIDProductIDKey as CFString) as? Int ?? 0
         let name = String(format: "%@  %04X:%04X", product, vid, pid)
+        DiagnosticsLog.shared.log("手柄已连接 \(name)")
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.connected = true
@@ -1265,6 +1344,8 @@ final class Engine: ObservableObject {
     private func detach(_ dev: IOHIDDevice) {
         guard device == dev else { return }
         device = nil
+        lastHIDReportAt = nil
+        DiagnosticsLog.shared.log("手柄已断开")
         stateLock.lock()
         latest = []
         stateLock.unlock()
@@ -1286,6 +1367,15 @@ final class Engine: ObservableObject {
 
 
     private func ingest(_ p: UnsafeMutablePointer<UInt8>, _ len: CFIndex) {
+        let now = CACurrentMediaTime()
+        if let last = lastHIDReportAt {
+            let gap = now - last
+            if gap > 0.03, now - lastHIDGapLog > 0.5 {
+                lastHIDGapLog = now
+                DiagnosticsLog.shared.log(String(format: "HID 上报断档 %.1fms", gap * 1000))
+            }
+        }
+        lastHIDReportAt = now
         var a = [UInt8](repeating: 0, count: max(len, 0))
         for i in 0..<a.count { a[i] = p[i] }
         stateLock.lock()
@@ -1314,12 +1404,13 @@ final class Engine: ObservableObject {
         var snap = raw
         snap.buttons.remove(30)
         snap.buttons.remove(31)
-        if snap != prevLogSnap {
+        if snap.buttons != prevLogSnap.buttons || snap.hat != prevLogSnap.hat {
             var logs: [String] = []
             for n in snap.buttons.subtracting(prevLogSnap.buttons).sorted() { logs.append("btn \(n)  ↓") }
             for n in prevLogSnap.buttons.subtracting(snap.buttons).sorted() { logs.append("btn \(n)  ↑") }
             if snap.hat != prevLogSnap.hat { logs.append("hat " + (snap.hat == 15 ? "—" : "\(snap.hat)")) }
-            prevLogSnap = snap
+            prevLogSnap.buttons = snap.buttons
+            prevLogSnap.hat = snap.hat
             if !logs.isEmpty {
                 let stamp = clockText.string(from: Date())
                 DispatchQueue.main.async { [weak self] in
@@ -1332,15 +1423,20 @@ final class Engine: ObservableObject {
             }
         }
 
-        let hud = ballInput(snap)
-        let hudSnap = hud.active ? snap : PadState()
-        if hud.active && now.timeIntervalSince(lastActivityPosted) >= 0.25 {
+        let activityDue = now.timeIntervalSince(lastActivityPosted) >= 0.25
+        let snapshotDue = now.timeIntervalSince(lastSnapshotPublish) >= 1.0 / 15.0
+        // 不必在 125Hz 的输入节奏上反复计算 HUD 映射，降到 15Hz 快照/4Hz 活跃检查即可。
+        let input = (snapshotDue || activityDue) ? ballInput(snap) : nil
+        if activityDue, let input, input.active {
             lastActivityPosted = now
             DispatchQueue.main.async { [weak self] in self?.lastActivity = now }
         }
 
-        if now.timeIntervalSince(lastSnapshotPublish) >= 0.03 {
+        // 15Hz 对悬浮球和测试器已经足够；原来 33Hz 会明显放大 SwiftUI 重绘开销。
+        if snapshotDue {
             lastSnapshotPublish = now
+            let currentInput = input ?? ballInput(snap)
+            let hudSnap = currentInput.active ? snap : PadState()
             let sendTester = snap != publishedTesterSnapshot
             let sendHud = hudSnap != publishedHudSnapshot
             if sendTester || sendHud {
@@ -1461,7 +1557,50 @@ final class Engine: ObservableObject {
         }
     }
 
+    private func finishMoveStats(at tickTime: Double) {
+        let elapsed = tickTime - moveStatsStart
+        guard elapsed >= 5 else { return }
+        if moveEventCount > 0, !moveTickGapsMs.isEmpty {
+            let sorted = moveTickGapsMs.sorted()
+            let n = sorted.count
+            func pct(_ q: Double) -> Double {
+                sorted[min(n - 1, max(0, Int(Double(n - 1) * q)))]
+            }
+            let over12 = sorted.filter { $0 > 12 }.count
+            let over20 = sorted.filter { $0 > 20 }.count
+            DiagnosticsLog.shared.log(String(
+                format: "移动计时 %.1fs ticks=%d moves=%d gapP50=%.2f P95=%.2f max=%.2fms >12=%d >20=%d tickMax=%.2fms locMax=%.2fms postMax=%.2fms hidAgeMax=%.1fms driftMax=%.1fpx resync=%d resyncMax=%.1fpx",
+                elapsed, n, moveEventCount, pct(0.5), pct(0.95), sorted.last ?? 0,
+                over12, over20, moveTickWorkMaxMs, moveLocMaxMs, movePostMaxMs,
+                moveHIDAgeMaxMs, moveDriftMaxPx, moveResyncCount, moveResyncMaxPx
+            ))
+        }
+        moveStatsStart = tickTime
+        moveTickGapsMs.removeAll(keepingCapacity: true)
+        moveTickWorkMaxMs = 0
+        moveLocMaxMs = 0
+        movePostMaxMs = 0
+        moveHIDAgeMaxMs = 0
+        moveDriftMaxPx = 0
+        moveEventCount = 0
+        moveResyncCount = 0
+        moveResyncMaxPx = 0
+    }
+
     private func tick() {
+        let tickTime = CACurrentMediaTime()
+        let tickGap = tickTime - lastTickObserved
+        lastTickObserved = tickTime
+        if tickGap > 0.03, tickTime - lastTickGapLog > 0.5 {
+            lastTickGapLog = tickTime
+            DiagnosticsLog.shared.log(String(format: "输入循环断档 %.1fms", tickGap * 1000))
+        }
+        moveTickGapsMs.append(tickGap * 1000)
+        defer {
+            let work = (CACurrentMediaTime() - tickTime) * 1000
+            moveTickWorkMaxMs = max(moveTickWorkMaxMs, work)
+            finishMoveStats(at: tickTime + work / 1000)
+        }
         let now = Date()
         if now.timeIntervalSince(lastCheck) > 1 {
             lastCheck = now
@@ -1488,6 +1627,7 @@ final class Engine: ObservableObject {
         let overriding = bridgeState.overriding
         if holding != gameBridgeHeld {
             gameBridgeHeld = holding
+            DiagnosticsLog.shared.log(holding ? "网页接管，暂停键鼠输出" : "网页交还，恢复键鼠输出")
             releaseAllHeld()
             if holding, capturing != nil {
                 DispatchQueue.main.async { [weak self] in self?.cancelCapture() }
@@ -1665,30 +1805,55 @@ final class Engine: ObservableObject {
 
         var vx = norm(s.lx), vy = norm(s.ly)
         let clicking = leftHeld || rightHeld || centerHeld
-        if clicking {
-            // 点按钮时摇杆常还有一点余量，小幅偏转不移动光标，避免点空
-            if abs(vx) < 0.3 { vx = 0 }
-            if abs(vy) < 0.3 { vy = 0 }
-        }
+        // 点按钮时摇杆常还有一点余量：只在按下后很短的时间内、且推杆幅度较小时
+        // 稳住光标，避免短按点空。推杆明显偏转说明是在拖动，必须立即跟随，
+        // 否则按住鼠标键移动时会整段冻结，主观上就是明显的卡顿。
+        let clickGuard = clicking
+            && Date().timeIntervalSince(mouseDownAt) < 0.06
+            && max(abs(vx), abs(vy)) < 0.3
+        if clickGuard { vx = 0; vy = 0 }
         // 平滑掉 8 位摇杆逐格跳变；回中时快速归零，避免滑行
         smoothVX += (vx - smoothVX) * (vx == 0 ? 0.8 : 0.55)
         smoothVY += (vy - smoothVY) * (vy == 0 ? 0.8 : 0.55)
 
-        // 刚按下的 120ms 内先稳住光标（推杆拖动时仍会移动），保证短按是一次点击
-        let clickLock = clicking && Date().timeIntervalSince(mouseDownAt) < 0.12
-        if !clickLock && (abs(smoothVX) > 0.004 || abs(smoothVY) > 0.004) {
+        if !clickGuard && (abs(smoothVX) > 0.004 || abs(smoothVY) > 0.004) {
             var mult = 1.0
             if slowHeld { mult *= slowScale }
             if fastHeld { mult *= fastScale }
             // 中段更线性，手感更顺；满推仍到 1
             let curve = { (v: Double) in v * (0.4 + 0.6 * abs(v)) }
-            let cur = CGEvent(source: nil)?.location ?? .zero
-            var p = virtualCursor ?? cur
-            if hypot(p.x - cur.x, p.y - cur.y) > 4 { p = cur }   // 真鼠标动过就重新同步
             let dx = curve(smoothVX) * speed * mult * frame
             let dy = curve(smoothVY) * speed * mult * frame
+            // 只在重新开始移动时回读实际光标。移动中每 tick 回读会看到光标
+            // 比 virtualCursor 慢一帧甚至数帧（WindowServer 按显示刷新更新），
+            // 旧的重同步逻辑因此把刚积累的位移丢掉，移动就会周期性顿一下。
+            // 移动过程中完全靠 virtualCursor 累加；低频探测只用于诊断，不回写。
+            let resumed = virtualCursor == nil || now - lastMoveAt > 0.15
+            let probe = resumed || now - lastCursorProbeAt > 0.5
+            var actual: CGPoint?
+            if probe {
+                let locStart = CACurrentMediaTime()
+                actual = CGEvent(source: nil)?.location ?? .zero
+                moveLocMaxMs = max(moveLocMaxMs, (CACurrentMediaTime() - locStart) * 1000)
+                lastCursorProbeAt = now
+            }
+            var p = virtualCursor ?? actual ?? .zero
+            if let cur = actual, let old = virtualCursor {
+                let drift = hypot(old.x - cur.x, old.y - cur.y)
+                moveDriftMaxPx = max(moveDriftMaxPx, Double(drift))
+                if resumed {
+                    p = cur
+                    moveResyncCount += 1
+                    moveResyncMaxPx = max(moveResyncMaxPx, Double(drift))
+                }
+            } else if let cur = actual {
+                p = cur
+                moveResyncCount += 1
+            }
+            lastMoveAt = now
             p.x += CGFloat(dx)
             p.y += CGFloat(dy)
+            p = clampToActiveDisplays(p)
             virtualCursor = p
 
             let type: CGEventType
@@ -1705,7 +1870,14 @@ final class Engine: ObservableObject {
             if leftHeld || rightHeld || centerHeld {
                 e?.setIntegerValueField(.mouseEventClickState, value: 1)
             }
+            let postStart = CACurrentMediaTime()
             e?.post(tap: .cghidEventTap)
+            movePostMaxMs = max(movePostMaxMs, (CACurrentMediaTime() - postStart) * 1000)
+            moveEventCount += 1
+            stateLock.lock()
+            let hidAge = Date().timeIntervalSince(lastInputReportAt) * 1000
+            stateLock.unlock()
+            moveHIDAgeMaxMs = max(moveHIDAgeMaxMs, hidAge)
             action(leftHeld || rightHeld || centerHeld ? "拖动"
                    : (mult < 1 ? "精准移动" : (mult > 1 ? "快速移动" : "移动")))
         } else if leftHeld || rightHeld || centerHeld {
@@ -1730,6 +1902,34 @@ final class Engine: ObservableObject {
             e?.post(tap: .cghidEventTap)
             action("滚动")
         }
+    }
+
+    /// 合成事件用绝对坐标；推到屏幕边缘时把 virtualCursor 限制在显示器内，
+    /// 否则虚拟位置会一直飞出屏幕，反向推杆时要等它“飞回来”才能移动。
+    private func clampToActiveDisplays(_ point: CGPoint) -> CGPoint {
+        let now = CACurrentMediaTime()
+        if cachedDisplayBounds.isEmpty || now - lastDisplayRefresh > 1 {
+            lastDisplayRefresh = now
+            var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+            var count: UInt32 = 0
+            if CGGetActiveDisplayList(16, &ids, &count) == .success, count > 0 {
+                cachedDisplayBounds = (0..<Int(count)).map { CGDisplayBounds(ids[$0]) }
+            }
+        }
+        guard !cachedDisplayBounds.isEmpty else { return point }
+        var best = point
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for b in cachedDisplayBounds {
+            if b.contains(point) { return point }
+            let x = min(max(point.x, b.minX), b.maxX)
+            let y = min(max(point.y, b.minY), b.maxY)
+            let d = hypot(point.x - x, point.y - y)
+            if d < bestDistance {
+                bestDistance = d
+                best = CGPoint(x: x, y: y)
+            }
+        }
+        return best
     }
 
     private func r3Stick(_ s: PadState) {
@@ -3421,6 +3621,23 @@ struct FloatingBallView: View {
     @State private var pulse = false
     @State private var hovered = false
     @State private var holdStart: Date?
+    @State private var idle = false
+    @State private var idleCheck: DispatchWorkItem?
+    @State private var wasInputActive = false
+
+    /// 用一次性延时任务代替常驻的 4Hz TimelineView：
+    /// 空闲时不再反复重建整个悬浮球视图，只有状态切换时才刷新。
+    private func scheduleIdleTransition() {
+        idleCheck?.cancel()
+        if idle { idle = false }
+        let work = DispatchWorkItem {
+            guard !ballInput(hudInput.snapshot).active, !hovered else { return }
+            guard Date().timeIntervalSince(engine.lastActivity) > 5 else { return }
+            idle = true
+        }
+        idleCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.2, execute: work)
+    }
 
     // MARK: 输入反馈
 
@@ -3505,7 +3722,6 @@ struct FloatingBallView: View {
             .padding(.vertical, 2)
             .background(Capsule().fill(Color.black.opacity(0.28)))
             .overlay(Capsule().strokeBorder(accent.opacity(0.55), lineWidth: 0.6))
-            .shadow(color: Color.black.opacity(0.25), radius: 2, y: 1)
     }
 
     private func chips(_ input: BallInput) -> some View {
@@ -3538,7 +3754,6 @@ struct FloatingBallView: View {
                         .foregroundStyle(Color.white.opacity(0.30))
                     Text("力度 \(percent(level))")
                         .foregroundStyle(Color.white.opacity(0.95))
-                        .shadow(color: accent.opacity(0.85), radius: 3)
                 }
                 .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
                 .lineLimit(1)
@@ -3597,7 +3812,6 @@ struct FloatingBallView: View {
                     )
                     .frame(width: 14, height: 14)
                     .overlay(Circle().strokeBorder(Color.black.opacity(0.28), lineWidth: 0.6))
-                    .shadow(color: tint.opacity(active ? 0.95 : 0.30), radius: active ? 6 : 2)
                     .offset(
                         x: CGFloat(vector.dx) * travel,
                         y: CGFloat(vector.dy) * travel
@@ -3647,7 +3861,6 @@ struct FloatingBallView: View {
                     .foregroundStyle(
                         LinearGradient(colors: [accent, accent2],
                                        startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .shadow(color: accent.opacity(0.75), radius: 5)
                     .scaleEffect(1 + 0.10 * CGFloat(level))
                 Text(engine.currentProfile.name)
                     .font(.system(size: 15.5, weight: .semibold, design: .rounded))
@@ -3660,7 +3873,6 @@ struct FloatingBallView: View {
                 Text(actionText)
                     .font(.system(size: 8.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(level > 0.02 ? Color.white.opacity(0.92) : accent.opacity(0.88))
-                    .shadow(color: Color.black.opacity(level > 0.02 ? 0.35 : 0), radius: 2, y: 1)
                     .lineLimit(1)
                     .frame(width: 76)
                     .padding(.top, 2)
@@ -3684,7 +3896,6 @@ struct FloatingBallView: View {
             BallWave(phase: phase + 1.7, level: max(0, level - 0.05))
                 .fill(accent.opacity(0.16))
         }
-        .blur(radius: 1.5)
         .opacity(level > 0.01 ? 0.75 : 0)
     }
 
@@ -3710,17 +3921,22 @@ struct FloatingBallView: View {
                     colors: [Color.clear, Color.black.opacity(0.55)],
                     center: .center, startRadius: 34, endRadius: 74)
             )
-            // 内核极光
+            // 内核极光：用径向渐变代替高斯模糊，省掉离屏渲染。
             Circle()
-                .fill(accent.opacity(0.26 + 0.30 * level))
-                .frame(width: 64, height: 64)
-                .blur(radius: 24)
-                .offset(x: 20, y: 34)
-                .blendMode(.plusLighter)
+                .fill(
+                    RadialGradient(
+                        colors: [accent.opacity(0.26 + 0.30 * level), accent.opacity(0)],
+                        center: .center, startRadius: 0, endRadius: 34)
+                )
+                .frame(width: 96, height: 96)
+                .offset(x: 12, y: 18)
             // 呼吸光
             Circle()
-                .fill(accent.opacity(0.14 + 0.28 * level))
-                .blur(radius: 18)
+                .fill(
+                    RadialGradient(
+                        colors: [accent.opacity(0.14 + 0.28 * level), accent.opacity(0)],
+                        center: .center, startRadius: 0, endRadius: 58)
+                )
                 .scaleEffect(breathScale)
             // 压力液面
             liquid(level: level, phase: wavePhase)
@@ -3733,13 +3949,12 @@ struct FloatingBallView: View {
         Circle()
             .trim(from: 0.0, to: 0.24)
             .stroke(
-                AngularGradient(
-                    gradient: Gradient(colors: [accent.opacity(0), accent, accent2]),
-                    center: .center),
+                LinearGradient(
+                    colors: [accent.opacity(0), accent, accent2],
+                    startPoint: .topLeading, endPoint: .bottomTrailing),
                 style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
             .padding(5)
             .rotationEffect(.degrees((time * 36).truncatingRemainder(dividingBy: 360)))
-            .shadow(color: accent.opacity(0.85), radius: 4)
             .opacity(0.55 + 0.45 * level)
     }
 
@@ -3758,7 +3973,6 @@ struct FloatingBallView: View {
             .stroke(Color.white.opacity(0.35),
                     style: StrokeStyle(lineWidth: 1.1, lineCap: .round))
             .padding(2)
-            .blur(radius: 0.4)
             .opacity(0.75 + 0.25 * level)
     }
 
@@ -3770,12 +3984,11 @@ struct FloatingBallView: View {
             Circle()
                 .trim(from: 0, to: max(0.001, level))
                 .stroke(
-                    AngularGradient(gradient: Gradient(colors: [accent, accent2, accent]),
-                                    center: .center),
+                    LinearGradient(colors: [accent, accent2, accent],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
                     style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .padding(2)
-                .shadow(color: accent.opacity(0.85), radius: 5)
                 .opacity(level > 0.01 ? 1 : 0)
         }
     }
@@ -3803,40 +4016,47 @@ struct FloatingBallView: View {
         let wavePhase = motionTime * 2.4
         let phase = wavePhase.truncatingRemainder(dividingBy: 1)
         return ZStack {
-            orbBody(level: level, wavePhase: wavePhase, time: motionTime)
-            mainRing(level: level, time: motionTime)
-            secondaryRing(level: level, time: motionTime)
-            specularEdge(level: level)
-            pressureRing(level: level)
-            pulseRings(level: level, phase: phase, active: input.active)
-            orbContent(input: input, level: level)
+            // 外发光用径向渐变代替 shadow，省掉每帧离屏模糊。
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [accent.opacity(0.20 + 0.25 * level), accent.opacity(0)],
+                        center: .center, startRadius: 50, endRadius: 74)
+                )
+                .frame(width: 148, height: 148)
+            ZStack {
+                orbBody(level: level, wavePhase: wavePhase, time: motionTime)
+                mainRing(level: level, time: motionTime)
+                secondaryRing(level: level, time: motionTime)
+                specularEdge(level: level)
+                pressureRing(level: level)
+                pulseRings(level: level, phase: phase, active: input.active)
+                orbContent(input: input, level: level)
+            }
+            .frame(width: 116, height: 116)
+            .scaleEffect(1 + 0.045 * CGFloat(level) + (pulse ? 0.015 : 0))
+            .overlay(
+                Circle().strokeBorder(
+                    LinearGradient(colors: [Color.white.opacity(0.32),
+                                            Color.white.opacity(0.04),
+                                            Color.white.opacity(0.12)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    lineWidth: 0.8)
+            )
+            .animation(.easeInOut(duration: 0.4), value: engine.activeProfileID)
+            .animation(.easeOut(duration: 0.22), value: input.active)
+            .animation(.spring(response: 0.22, dampingFraction: 0.55), value: pulse)
         }
-        .frame(width: 116, height: 116)
-        .scaleEffect(1 + 0.045 * CGFloat(level) + (pulse ? 0.015 : 0))
-        .overlay(
-            Circle().strokeBorder(
-                LinearGradient(colors: [Color.white.opacity(0.32),
-                                        Color.white.opacity(0.04),
-                                        Color.white.opacity(0.12)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                lineWidth: 0.8)
-        )
-        .shadow(color: accent.opacity(0.35 + 0.45 * level),
-                radius: CGFloat(13 + 8 * level), y: 3)
-        .saturation(engine.enabled ? 1 : 0.25)
-        .animation(.easeInOut(duration: 0.4), value: engine.activeProfileID)
-        .animation(.easeOut(duration: 0.22), value: input.active)
-        .animation(.spring(response: 0.22, dampingFraction: 0.55), value: pulse)
         .frame(width: 148, height: 148)
+        .opacity(engine.enabled ? 1 : 0.55)
     }
 
     private var orbLayer: some View {
         let input = ballInput(hudInput.snapshot)
-        return TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !input.active)) { ctx in
-            let heldFor = holdStart.map { ctx.date.timeIntervalSince($0) } ?? 0
-            let level = strength(of: input, heldFor: heldFor)
-            orb(time: ctx.date, input: input, level: level)
-        }
+        let now = Date()
+        let heldFor = holdStart.map { now.timeIntervalSince($0) } ?? 0
+        let level = strength(of: input, heldFor: heldFor)
+        return orb(time: now, input: input, level: level)
         .frame(width: 148, height: 148)
     }
 
@@ -3912,54 +4132,43 @@ struct FloatingBallView: View {
         .accessibilityLabel(engine.batteryEstimatePercent.map { "电量估算，约 \($0)%" } ?? "电量估算未校准")
     }
 
-    /// 球体阴影的外沿在窗口边界前柔和淡出，避免 188 面板把光晕裁成方形。
-    private var glowMask: some View {
-        RadialGradient(
-            stops: [
-                .init(color: .white, location: 0.0),
-                .init(color: .white, location: 0.87),
-                .init(color: .clear, location: 1.0),
-            ],
-            center: .center,
-            startRadius: 0,
-            endRadius: 94
-        )
-        .frame(width: 188, height: 188)
-    }
-
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
-            let idle = ctx.date.timeIntervalSince(engine.lastActivity) > 5
-                && !hovered
-                && !ballInput(hudInput.snapshot).active
-            ZStack(alignment: .topTrailing) {
-                Color.clear
-                    .frame(width: 148, height: 148)
-                    .overlay {
-                        orbLayer
-                            .frame(width: 188, height: 188)
-                            .mask(glowMask)
-                            .opacity(idle ? 0.35 : 1.0)
-                            .scaleEffect(idle ? 0.95 : 1.0)
-                    }
-                batteryPill
-                    .padding(.top, 1)
-                    .padding(.trailing, 1)
-                    .opacity(idle ? 0.78 : 1.0)
-            }
-            .frame(width: 148, height: 148)
-            .padding(20)
-            .animation(.easeInOut(duration: 1.4), value: idle)
-            .onHover { hovered = $0 }
+        ZStack(alignment: .topTrailing) {
+            Color.clear
+                .frame(width: 148, height: 148)
+                .overlay {
+                    orbLayer
+                        .frame(width: 188, height: 188)
+                        .opacity(idle ? 0.35 : 1.0)
+                        .scaleEffect(idle ? 0.95 : 1.0)
+                }
+            batteryPill
+                .padding(.top, 1)
+                .padding(.trailing, 1)
+                .opacity(idle ? 0.78 : 1.0)
+        }
+        .frame(width: 148, height: 148)
+        .padding(20)
+        .animation(.easeInOut(duration: 1.4), value: idle)
+        .onHover {
+            hovered = $0
+            scheduleIdleTransition()
         }
         .onAppear {
             ingest(hudInput.snapshot)
+            scheduleIdleTransition()
         }
         .onChange(of: hudInput.snapshot) { _, newSnapshot in
             ingest(newSnapshot)
+            let active = ballInput(newSnapshot).active
+            if active != wasInputActive {
+                wasInputActive = active
+                scheduleIdleTransition()
+            }
         }
         .onChange(of: engine.lastAction) { _, _ in
             pulse = true
+            scheduleIdleTransition()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
                 pulse = false
             }

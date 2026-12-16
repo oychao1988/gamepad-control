@@ -770,6 +770,10 @@ final class Engine: ObservableObject {
     private var activeModeActions: [Int: ModeAction] = [:]
     private var slowHeld = false
     private var fastHeld = false
+    /// 删除键按住连发：为 nil 表示当前没在连发。
+    private var deleteRepeatNext: Double?
+    private static let deleteRepeatDelay: Double = 0.4
+    private static let deleteRepeatInterval: Double = 0.06
     private var prevDirs: Set<Int> = []
     private var capturedMods: Set<Int> = []
     private var captureLocked = false
@@ -1750,6 +1754,7 @@ final class Engine: ObservableObject {
         prevButtons = s.buttons
         for b in added { press(b, layerKey: layerKey, now: now, map: actionMap) }
         for b in removed { release(b, map: actionMap) }
+        repeatHeldDelete()
 
         // Home：短按执行绑定的动作（默认调度中心），长按 0.7 秒切换模式
         if homeDown {
@@ -2001,6 +2006,50 @@ final class Engine: ObservableObject {
 
     // MARK: 事件
 
+    /// 合成点击前把光标下的普通窗口及其应用激活到前台。
+    /// 注入的 mouseDown 与真实鼠标不同：可能只把事件派发给窗口内容，却
+    /// 不会触发系统的“点击即激活”，导致之后注入的快捷键（如刷新 ⌘R）
+    /// 仍发到原来的前台应用。这里做一次 best-effort 激活。
+    private func activateWindowUnderCursor(at point: CGPoint) {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
+        var targetPID: pid_t = 0
+        for info in list {
+            guard let layer = info[kCGWindowLayer as String] as? Int,
+                  let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict)
+            else { continue }
+            guard bounds.contains(point) else { continue }
+            // 手柄自己的 HUD / 窗口：保持不抢前台，让合成点击照常落到 HUD。
+            if ownerPID == ProcessInfo.processInfo.processIdentifier { return }
+            // 菜单栏、Dock、弹层等不是要激活的普通内容窗口。
+            guard layer == 0 else { return }
+            targetPID = ownerPID
+            break
+        }
+        guard targetPID > 0 else { return }
+
+        // 用 AX 抬起光标下的具体窗口，同一个 App 有多个窗口时也正确。
+        let systemWide = AXUIElementCreateSystemWide()
+        var element: AXUIElement?
+        if AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &element) == .success,
+           let element {
+            var axPID: pid_t = 0
+            AXUIElementGetPid(element, &axPID)
+            var windowRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &windowRef) == .success,
+               let windowRef {
+                let window = windowRef as! AXUIElement
+                let app = AXUIElementCreateApplication(axPID)
+                AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, window)
+            }
+        }
+        NSRunningApplication(processIdentifier: targetPID)?.activate(options: [.activateAllWindows])
+    }
+
     private func mouseDown(_ b: CGMouseButton, _ t: CGEventType) {
         let p = CGEvent(source: nil)?.location ?? .zero
         virtualCursor = p
@@ -2010,6 +2059,7 @@ final class Engine: ObservableObject {
         case .right: rightHeld = true
         default: centerHeld = true
         }
+        activateWindowUnderCursor(at: p)
         // 先发一个 mouseMoved 更新 hover/hit-test，否则 App 自己合成的 mouseDown 会被系统忽略
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
         usleep(8_000)
@@ -2037,6 +2087,7 @@ final class Engine: ObservableObject {
         activeModeActions.removeAll()
         slowHeld = false
         fastHeld = false
+        deleteRepeatNext = nil
     }
 
     private func leftDown() {
@@ -2044,6 +2095,7 @@ final class Engine: ObservableObject {
         virtualCursor = p
         mouseDownAt = Date()
         leftHeld = true
+        activateWindowUnderCursor(at: p)
         // 先发一个 mouseMoved 更新 hover/hit-test，否则 App 自己合成的点击不会触发按钮
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
         usleep(8_000)
@@ -2131,12 +2183,31 @@ final class Engine: ObservableObject {
         case .fast:
             fastHeld = down
         case .layer(let a):
-            if down { perform(a) }
+            if a == .delete {
+                if down {
+                    perform(.delete)
+                    deleteRepeatNext = CACurrentMediaTime() + Self.deleteRepeatDelay
+                } else {
+                    deleteRepeatNext = nil
+                }
+            } else if down {
+                perform(a)
+            }
         case .hold(let code, let flags):
             if down { holdKeyDown(code, flags); action(act.title) } else { holdKeyUp(code, flags) }
         case .custom(let kind):
             if down { performCustom(kind); action(act.title) }
         }
+    }
+
+    /// 删除键按住时的自动连发（按住 0.4 秒后每 60ms 发一次退格）。
+    private func repeatHeldDelete() {
+        guard let next = deleteRepeatNext else { return }
+        let now = CACurrentMediaTime()
+        guard now >= next else { return }
+        key(51)
+        action("删除")
+        deleteRepeatNext = now + Self.deleteRepeatInterval
     }
 
     private func performCustom(_ kind: CustomActionKind) {

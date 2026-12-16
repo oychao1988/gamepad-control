@@ -131,7 +131,7 @@ struct PadTrigger: Hashable, Codable {
 enum LayerAction: String, CaseIterable, Codable {
     case copy, paste, cut, undo, selectAll, save, delete
     case reload
-    case spotlight, lockScreen, screenshot
+    case spotlight, lockScreen, screenshot, snapshot
     case prevApp, nextApp, inputSource, fullScreen
     case mission, spaceLeft, spaceRight, appWindows
 
@@ -148,6 +148,7 @@ enum LayerAction: String, CaseIterable, Codable {
         case .spotlight: return "聚焦搜索"
         case .lockScreen: return "锁屏"
         case .screenshot: return "截图（框选）"
+        case .snapshot: return "Snapshot（F1）"
         case .prevApp: return "上一应用"
         case .nextApp: return "下一应用"
         case .inputSource: return "切换输入法"
@@ -171,6 +172,7 @@ enum LayerAction: String, CaseIterable, Codable {
         case .spotlight: return "⌘Space"
         case .lockScreen: return "⌃⌘Q"
         case .screenshot: return "⌘⇧4"
+        case .snapshot: return "F1"
         case .prevApp: return "⌘⇧Tab"
         case .nextApp: return "⌘Tab"
         case .inputSource: return "⌃Space"
@@ -194,6 +196,7 @@ enum LayerAction: String, CaseIterable, Codable {
         case .spotlight: return PadTrigger(mods: [14], button: 7)
         case .lockScreen: return PadTrigger(mods: [14], button: 8)
         case .screenshot: return PadTrigger(mods: [14], button: 13)
+        case .snapshot: return PadTrigger(mods: [14], button: 15)   // M1 + M2 同时按
         case .prevApp: return PadTrigger(mods: [15], button: 7)
         case .nextApp: return PadTrigger(mods: [15], button: 8)
         case .inputSource: return PadTrigger(mods: [15], button: 11)
@@ -774,11 +777,15 @@ final class Engine: ObservableObject {
     private var deleteRepeatNext: Double?
     private static let deleteRepeatDelay: Double = 0.4
     private static let deleteRepeatInterval: Double = 0.06
+    /// M1+M2 同时按住多久才触发 Snapshot（秒），避免误碰背键就拍照。
+    private static let paddleHoldDelay: Double = 0.4
     private var prevDirs: Set<Int> = []
     private var capturedMods: Set<Int> = []
     private var captureLocked = false
     private var layerDownAt: [Int: Date] = [:]
     private var layerUsed: Set<Int> = []
+    private var paddleComboActive = false
+    private var paddleBothDownAt: Date?   // 两只背键都处于按下状态的起点（取后按下的那一只）
     private var r3PageDir = 0
     private var r3LastPage = Date.distantPast
     private var homeConsumed = false
@@ -1232,6 +1239,11 @@ final class Engine: ObservableObject {
         let removed = prevButtons.subtracting(s.buttons)
         let hatChanged = s.hat != prevHat
         for m in [14, 15] where added.contains(m) { capturedMods.insert(m) }
+        // 两个背键同时按下 = M1 + M2 组合（原来只捕获 14/15 作为层键，这里补上）。
+        if s.buttons.contains(14) && s.buttons.contains(15) {
+            commitCapture(target, PadTrigger(mods: [14], button: 15))
+            return
+        }
         var candidates = added.filter({ $0 != 14 && $0 != 15 })
         if candidates.contains(30) { candidates.remove(9) }
         if candidates.contains(31) { candidates.remove(10) }
@@ -1734,7 +1746,9 @@ final class Engine: ObservableObject {
             captureLocked = false
         }
 
-        let layerKey = s.buttons.contains(14) ? 14 : (s.buttons.contains(15) ? 15 : 0)
+        // M1+M2 同时按住时不再算作 M1/M2 的层键，避免触发 M1/M2 + 其他键的组合（复制、截图等）。
+        let bothPaddles = s.buttons.contains(14) && s.buttons.contains(15)
+        let layerKey = bothPaddles ? 0 : (s.buttons.contains(14) ? 14 : (s.buttons.contains(15) ? 15 : 0))
         if layerKey == 15 {
             r3Stick(s)
         } else if layerKey == 14 {
@@ -1752,12 +1766,34 @@ final class Engine: ObservableObject {
         let added = s.buttons.subtracting(prevButtons)
         let removed = prevButtons.subtracting(s.buttons)
         prevButtons = s.buttons
-        for b in added { press(b, layerKey: layerKey, now: now, map: actionMap) }
+        let paddleEdge = added.contains(14) || added.contains(15) || removed.contains(14) || removed.contains(15)
+        if paddleEdge {
+            DiagnosticsLog.shared.log("背键边沿 added=\(added.sorted()) removed=\(removed.sorted()) both=\(bothPaddles) layer=\(layerKey)")
+        }
+        for b in added { press(b, layerKey: layerKey, bothPaddles: bothPaddles, now: now, map: actionMap) }
         for b in removed { release(b, map: actionMap) }
+
+        // M1 + M2 双背键长按触发：两只都按住且持续超过 paddleHoldDelay 才触发一次，
+        // 短按不触发。计时起点取后按下的那只背键的时间，松开任一只就清零。
+        let paddleCombo = PadTrigger(mods: [14], button: 15)
+        if bothPaddles, !paddleComboActive, actionMap[paddleCombo] != nil {
+            if paddleBothDownAt == nil {
+                paddleBothDownAt = max(layerDownAt[14] ?? now, layerDownAt[15] ?? now)
+            }
+            if let since = paddleBothDownAt, now.timeIntervalSince(since) >= Self.paddleHoldDelay {
+                paddleComboActive = true
+                DiagnosticsLog.shared.log("M1+M2 长按 \(Self.paddleHoldDelay)s 达标，触发 combo")
+                pressTrigger(paddleCombo, map: actionMap)
+            }
+        } else if !bothPaddles {
+            paddleBothDownAt = nil
+        }
         repeatHeldDelete()
 
         // Home：短按执行绑定的动作（默认调度中心），长按 0.7 秒切换模式
         if homeDown {
+            // 双背键按住期间连 Home 的短按/长按也屏蔽，避免两个组合动作一起触发。
+            if bothPaddles { homeConsumed = true }
             if layerKey == 0, !homeConsumed {
                 if homeDownAt == nil { homeDownAt = now }
                 if let t = homeDownAt, !homeLongFired, now.timeIntervalSince(t) > 0.7 {
@@ -2085,6 +2121,8 @@ final class Engine: ObservableObject {
         if rightHeld { mouseUp(.right, .rightMouseUp) }
         if centerHeld { mouseUp(.center, .otherMouseUp) }
         activeModeActions.removeAll()
+        paddleComboActive = false
+        paddleBothDownAt = nil
         slowHeld = false
         fastHeld = false
         deleteRepeatNext = nil
@@ -2107,10 +2145,17 @@ final class Engine: ObservableObject {
         e?.post(tap: .cghidEventTap)
     }
 
-    private func press(_ b: Int, layerKey: Int, now: Date, map: [PadTrigger: ModeAction]) {
+    private func press(_ b: Int, layerKey: Int, bothPaddles: Bool, now: Date, map: [PadTrigger: ModeAction]) {
         if b == 14 || b == 15 {
             layerDownAt[b] = now
             layerUsed.remove(b)
+            // M1 + M2 组合改为长按触发：抬起时不发动作，由 tick 里按住满 paddleHoldDelay 才触发。
+            // 先占位抑制两背键各自的单键动作（上一曲/下一曲），避免组合长按响应中混进单键。
+            let paddleCombo = PadTrigger(mods: [14], button: 15)
+            if bothPaddles, map[paddleCombo] != nil {
+                layerUsed.insert(14)
+                layerUsed.insert(15)
+            }
             return
         }
         let mods = layerKey != 0 ? [layerKey] : []
@@ -2140,7 +2185,12 @@ final class Engine: ObservableObject {
             let used = layerUsed.contains(b)
             layerUsed.remove(b)
             layerDownAt[b] = nil
-            if !used, let a = map[PadTrigger(mods: [], button: b)] {
+            paddleBothDownAt = nil   // 任一只背键松开即重新计时
+            // M1 + M2 组合动作在松开任一背键时就结束（发送抬起）。
+            if let a = activeModeActions.removeValue(forKey: 15) {
+                paddleComboActive = false
+                performMode(a, down: false)
+            } else if !used, let a = map[PadTrigger(mods: [], button: b)] {
                 performTap(a)
             }
             return
@@ -2329,6 +2379,11 @@ final class Engine: ObservableObject {
         case .spotlight: key(49, flags: .maskCommand); action("聚焦搜索")
         case .lockScreen: osaKey(12, ["control", "command"]); action("锁屏")
         case .screenshot: osaKey(21, ["command", "shift"]); action("截图")
+        case .snapshot:
+            DiagnosticsLog.shared.log("发送 Snapshot：F1 (System Events key code 122)")
+            // 功能键用 CGEvent 合成会被系统当成亮度键吞掉，改用 System Events 才送得到前台应用。
+            osaKey(122, [])
+            action("Snapshot（F1）")   // 游戏内的 Snapshot 快捷键
         case .prevApp: key(48, flags: [.maskCommand, .maskShift]); action("上一应用")
         case .nextApp: key(48, flags: .maskCommand); action("下一应用")
         case .inputSource: osaKey(49, ["control"]); action("切换输入法")
@@ -3006,7 +3061,7 @@ struct ControlPanelView: View {
                                target: .profile(engine.activeProfileID, action.id))
                 }
             }
-            Text("点「修改」后按下手柄按键即可更换；可直接按单键，或先按住 M1 / M2 再按另一个键作为组合键；冲突自动交换")
+            Text("点「修改」后按下手柄按键即可更换；可按单键、先按住 M1 / M2 再按另一个键，或同时按 M1 + M2；冲突自动交换")
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(Color.white.opacity(0.28))
         }

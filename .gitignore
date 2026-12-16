@@ -11,3 +11,6 @@ certs/
 
 # 本地测试文件
 *.log
+
+# WorkBuddy 项目记忆
+.workbuddy/

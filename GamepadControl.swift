@@ -73,13 +73,14 @@ struct LogLine: Identifiable {
 }
 
 enum PadMode: Int, CaseIterable, Codable {
-    case mouse = 0, browser, media
+    case mouse = 0, browser, media, rider
 
     var title: String {
         switch self {
         case .mouse: return "鼠标"
         case .browser: return "浏览器"
         case .media: return "媒体"
+        case .rider: return "机器人"
         }
     }
 }
@@ -134,6 +135,7 @@ enum LayerAction: String, CaseIterable, Codable {
     case spotlight, lockScreen, screenshot, snapshot
     case prevApp, nextApp, inputSource, fullScreen
     case mission, spaceLeft, spaceRight, appWindows
+    case keymap   // 显示当前按键映射速查浮层
 
     var title: String {
         switch self {
@@ -157,6 +159,7 @@ enum LayerAction: String, CaseIterable, Codable {
         case .spaceLeft: return "左移桌面"
         case .spaceRight: return "右移桌面"
         case .appWindows: return "应用窗口总览"
+        case .keymap: return "显示按键映射"
         }
     }
     var shortcut: String {
@@ -181,6 +184,7 @@ enum LayerAction: String, CaseIterable, Codable {
         case .spaceLeft: return "⌃←"
         case .spaceRight: return "⌃→"
         case .appWindows: return "⌃↓"
+        case .keymap: return "速查"
         }
     }
     var defaultTrigger: PadTrigger {
@@ -205,8 +209,13 @@ enum LayerAction: String, CaseIterable, Codable {
         case .spaceLeft: return PadTrigger(mods: [15], button: 104)
         case .spaceRight: return PadTrigger(mods: [15], button: 102)
         case .appWindows: return PadTrigger(mods: [15], button: 103)
+        case .keymap: return PadTrigger(mods: [15], button: 1)   // M2 + A
         }
     }
+}
+
+enum RiderCommand: String {
+    case arm, stop, neutral, heightUp, heightDown, rollLeft, rollRight
 }
 
 enum ActionKind {
@@ -218,6 +227,7 @@ enum ActionKind {
     case slow, fast
     case layer(LayerAction)          // 系统动作（复制/切桌面等）
     case hold(CGKeyCode, CGEventFlags)  // 按住型按键（语音输入）
+    case rider(RiderCommand)          // Rider-Pi 机器人控制
     case custom(CustomActionKind)
 }
 
@@ -300,6 +310,18 @@ enum ModeActions {
                 a("dDown", "方向下", "音量−", .media(1), dirDown),
                 a("dLeft", "方向左", "上一曲", .media(18), dirLeft),
                 a("dRight", "方向右", "下一曲", .media(17), dirRight),
+            ]
+        case .rider:
+            return [
+                a("riderArm", "解锁（允许运动）", "A", .rider(.arm), 1),
+                a("riderStop", "紧急停止", "B", .rider(.stop), 2),
+                a("riderNeutral", "回中（松开摇杆恢复）", "Y", .rider(.neutral), 5),
+                a("riderHeightUp", "升高", "十字↑", .rider(.heightUp), dirUp),
+                a("riderHeightDown", "降低", "十字↓", .rider(.heightDown), dirDown),
+                a("riderRollLeft", "左倾", "十字←", .rider(.rollLeft), dirLeft),
+                a("riderRollRight", "右倾", "十字→", .rider(.rollRight), dirRight),
+                a("slow", "精准（减速）", "可调倍率", .slow, 30),
+                a("fast", "加速", "可调倍率", .fast, 31),
             ]
         }
     }
@@ -654,6 +676,455 @@ final class GameBridge {
     }
 }
 
+// MARK: - Rider-Pi WiFi 连接
+
+/// 与机器人上的 rider_server.py 保持一条 JSON-lines TCP 连接。
+/// 网络状态都在串行 queue 上维护；configure/send/stop 可安全地从 8ms tick 调用。
+struct RiderLinkTelemetry {
+    var ready = false
+    var status = "未连接"
+    var rttLastMs: Double?
+    var rttAvgMs: Double?
+    var rttMinMs: Double?
+    var rttMaxMs: Double?
+    var jitterMs: Double?
+    var lossPercent = 0.0
+    var pingsSent = 0
+    var pongsReceived = 0
+    var pingsLost = 0
+    var framesSent = 0
+    var commandsSent = 0
+    var acksReceived = 0
+}
+
+private struct RiderTelemetryAction {
+    let id: String
+    let title: String
+    let shortcut: String
+    let trigger: String
+    let category: String
+    let transport: String
+}
+
+private struct RiderPendingCommand {
+    let actionID: String
+    let title: String
+    let startedAt: TimeInterval
+    var sentAt: TimeInterval?
+}
+
+private struct RiderActionStat {
+    var last: Double
+    var total: Double
+    var minimum: Double
+    var maximum: Double
+    var count: Int
+    var lastAt: TimeInterval
+    var average: Double { count > 0 ? total / Double(count) : 0 }
+}
+
+private struct RiderLastCommand {
+    let actionID: String
+    let title: String
+    let latencyMs: Double
+    let at: TimeInterval
+}
+
+final class RiderLink {
+    private let stateLock = NSLock()
+    private let statsLock = NSLock()
+    private let queue = DispatchQueue(label: "local.oychao.gamepad.rider", qos: .userInteractive)
+    private var readyFlag = false
+    private var requestedActive = false
+    private var requestedHost = ""
+    private var requestedPort: UInt16 = 0
+    private var telemetry = RiderLinkTelemetry()
+
+    // 以下只在 queue 上访问
+    private var connection: NWConnection?
+    private var targetHost = ""
+    private var targetPort: UInt16 = 0
+    private var retryWork: DispatchWorkItem?
+    private var lastStatus = ""
+    private var receiveBuffer = Data()
+    private var rttSamples: [Double] = []
+    private var pendingPings: [Int: TimeInterval] = [:]
+    private var pendingAcks: [Int: TimeInterval] = [:]
+    private var pingCounter = 0
+    private var lastPingSentAt: TimeInterval = 0
+    private let pingInterval: TimeInterval = 0.25
+    private let pingTimeout: TimeInterval = 2.0
+
+    var onStatus: ((String) -> Void)?
+    var onReady: ((Bool) -> Void)?
+    /// ack 到达时回调（切到主线程），时间戳为收到 ack 时的单调时钟。
+    var onAck: ((Int, TimeInterval) -> Void)?
+
+    var isReady: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return readyFlag
+    }
+
+    var linkTelemetry: RiderLinkTelemetry {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return telemetry
+    }
+
+    func configure(host: String, port: Int) {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validPort = (port > 0 && port <= 65535) ? UInt16(port) : 0
+        stateLock.lock()
+        let same = requestedActive && requestedHost == trimmed && requestedPort == validPort
+        if same {
+            stateLock.unlock()
+            return
+        }
+        requestedActive = true
+        requestedHost = trimmed
+        requestedPort = validPort
+        let oldReady = readyFlag
+        readyFlag = false
+        stateLock.unlock()
+        setTelemetryReady(false)
+        if oldReady { deliverReady(false) }
+        queue.async { [weak self] in
+            self?.reconcile(host: trimmed, port: validPort)
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        let wasActive = requestedActive
+        let oldReady = readyFlag
+        requestedActive = false
+        requestedHost = ""
+        requestedPort = 0
+        readyFlag = false
+        stateLock.unlock()
+        setTelemetryReady(false)
+        if oldReady { deliverReady(false) }
+        guard wasActive || oldReady else { return }
+        queue.async { [weak self] in
+            self?.reconcile(host: "", port: 0)
+        }
+    }
+
+    func send(fwd: Double, turn: Double, height: Double, roll: Double, armed: Bool, seq: Int? = nil) {
+        stateLock.lock()
+        let canSend = readyFlag
+        stateLock.unlock()
+        guard canSend else { return }
+        queue.async { [weak self] in
+            self?.sendOnQueue(fwd: fwd, turn: turn, height: height, roll: roll, armed: armed, seq: seq)
+        }
+    }
+
+    private func sendOnQueue(fwd: Double, turn: Double, height: Double, roll: Double, armed: Bool, seq: Int?) {
+        guard connection != nil else { return }
+        let now = CACurrentMediaTime()
+        prunePending(now: now)
+        var pingId: Int?
+        if now - lastPingSentAt >= pingInterval {
+            lastPingSentAt = now
+            pingCounter += 1
+            pingId = pingCounter
+            pendingPings[pingCounter] = now
+            updateTelemetry { $0.pingsSent += 1 }
+        }
+        var payload = String(format: "{\"v\":1,\"fwd\":%.3f,\"turn\":%.3f,\"height\":%.2f,\"roll\":%.2f,\"armed\":%@",
+                             fwd, turn, height, roll, armed ? "true" : "false")
+        if let seq {
+            pendingAcks[seq] = now
+            updateTelemetry { $0.commandsSent += 1 }
+            payload += ",\"seq\":\(seq)"
+        }
+        if let pingId {
+            payload += ",\"ping\":\(pingId)"
+        }
+        payload += "}\n"
+        updateTelemetry { $0.framesSent += 1 }
+        write(payload)
+    }
+
+    private func reconcile(host: String, port: UInt16) {
+        retryWork?.cancel()
+        retryWork = nil
+        stateLock.lock()
+        let active = requestedActive
+        let stillSame = requestedHost == host && requestedPort == port
+        stateLock.unlock()
+        if !active || !stillSame {
+            if let c = connection {
+                sendDisarmAndCancel(c)
+            }
+            connection = nil
+            targetHost = ""
+            targetPort = 0
+            notifyReady(false)
+            notifyStatus("未连接")
+            return
+        }
+        guard !host.isEmpty, port > 0 else {
+            if let c = connection { sendDisarmAndCancel(c) }
+            connection = nil
+            notifyReady(false)
+            notifyStatus("地址无效")
+            return
+        }
+        if let c = connection {
+            if targetHost == host && targetPort == port {
+                _ = c
+                return
+            }
+            sendDisarmAndCancel(c)
+            connection = nil
+        }
+        targetHost = host
+        targetPort = port
+        openConnection(host: host, port: port)
+    }
+
+    private func sendDisarmAndCancel(_ conn: NWConnection) {
+        let disarm = "{\"v\":1,\"fwd\":0.000,\"turn\":0.000,\"height\":85.00,\"roll\":0.00,\"armed\":false}\n"
+        conn.send(content: Data(disarm.utf8), completion: .contentProcessed { _ in })
+        conn.cancel()
+    }
+
+    private func openConnection(host: String, port: UInt16) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            notifyStatus("端口无效")
+            return
+        }
+        resetLinkSession()
+        notifyStatus("连接中…")
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters)
+        connection = conn
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn, self.connection === conn else { return }
+            switch state {
+            case .ready:
+                self.notifyReady(true)
+                self.notifyStatus("已连接 \(host):\(port)")
+                self.receive(conn)
+            case .waiting(let error):
+                self.notifyReady(false)
+                self.notifyStatus("连接失败：\(error.localizedDescription)")
+                self.drop(conn)
+            case .failed(let error):
+                self.notifyReady(false)
+                self.notifyStatus("连接失败：\(error.localizedDescription)")
+                self.drop(conn)
+            case .cancelled:
+                self.notifyReady(false)
+                if self.connection === conn {
+                    self.connection = nil
+                    self.scheduleRetry(host: host, port: port)
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func receive(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self, weak conn] data, _, isComplete, error in
+            guard let self, let conn, self.connection === conn else { return }
+            if let data {
+                self.parseServerData(data)
+            }
+            if isComplete || error != nil {
+                self.notifyReady(false)
+                self.drop(conn)
+                return
+            }
+            self.receive(conn)
+        }
+    }
+
+    private func parseServerData(_ data: Data) {
+        receiveBuffer.append(data)
+        while let newline = receiveBuffer.firstIndex(of: 0x0A) {
+            let line = receiveBuffer.subdata(in: receiveBuffer.startIndex..<newline)
+            receiveBuffer.removeSubrange(receiveBuffer.startIndex...newline)
+            parseServerLine(line)
+        }
+        if receiveBuffer.count > 65536 {
+            receiveBuffer.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func parseServerLine(_ line: Data) {
+        guard !line.isEmpty,
+              let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+        let now = CACurrentMediaTime()
+        if let ack = (object["ack"] as? NSNumber)?.intValue {
+            handleAck(seq: ack, at: now)
+        }
+        if let pong = (object["pong"] as? NSNumber)?.intValue {
+            handlePong(id: pong, at: now)
+        }
+    }
+
+    private func handleAck(seq: Int, at now: TimeInterval) {
+        guard pendingAcks.removeValue(forKey: seq) != nil else { return }
+        updateTelemetry { $0.acksReceived += 1 }
+        guard let onAck else { return }
+        DispatchQueue.main.async { onAck(seq, now) }
+    }
+
+    private func handlePong(id: Int, at now: TimeInterval) {
+        guard let sentAt = pendingPings.removeValue(forKey: id) else { return }
+        let rtt = max(0, (now - sentAt) * 1000)
+        rttSamples.append(rtt)
+        if rttSamples.count > 60 { rttSamples.removeFirst(rttSamples.count - 60) }
+        let average = rttSamples.reduce(0, +) / Double(rttSamples.count)
+        var jitter = 0.0
+        if rttSamples.count > 1 {
+            var variation = 0.0
+            for index in 1..<rttSamples.count {
+                variation += abs(rttSamples[index] - rttSamples[index - 1])
+            }
+            jitter = variation / Double(rttSamples.count - 1)
+        }
+        let minimum = rttSamples.min()
+        let maximum = rttSamples.max()
+        updateTelemetry {
+            $0.pongsReceived += 1
+            $0.rttLastMs = rtt
+            $0.rttAvgMs = average
+            $0.rttMinMs = minimum
+            $0.rttMaxMs = maximum
+            $0.jitterMs = jitter
+            let completed = $0.pongsReceived + $0.pingsLost
+            $0.lossPercent = completed > 0 ? Double($0.pingsLost) / Double(completed) * 100 : 0
+        }
+    }
+
+    private func prunePending(now: TimeInterval) {
+        var expiredPings: [Int] = []
+        for (id, sentAt) in pendingPings where now - sentAt > pingTimeout {
+            expiredPings.append(id)
+        }
+        if !expiredPings.isEmpty {
+            for id in expiredPings { pendingPings.removeValue(forKey: id) }
+            let lost = expiredPings.count
+            updateTelemetry {
+                $0.pingsLost += lost
+                let completed = $0.pongsReceived + $0.pingsLost
+                $0.lossPercent = completed > 0 ? Double($0.pingsLost) / Double(completed) * 100 : 0
+            }
+        }
+        for (seq, sentAt) in pendingAcks where now - sentAt > 3.0 {
+            pendingAcks.removeValue(forKey: seq)
+        }
+    }
+
+    private func resetLinkSession() {
+        receiveBuffer.removeAll(keepingCapacity: true)
+        rttSamples.removeAll()
+        pendingPings.removeAll()
+        pendingAcks.removeAll()
+        pingCounter = 0
+        lastPingSentAt = 0
+        updateTelemetry {
+            $0.rttLastMs = nil
+            $0.rttAvgMs = nil
+            $0.rttMinMs = nil
+            $0.rttMaxMs = nil
+            $0.jitterMs = nil
+            $0.lossPercent = 0
+            $0.pingsSent = 0
+            $0.pongsReceived = 0
+            $0.pingsLost = 0
+            $0.framesSent = 0
+            $0.commandsSent = 0
+            $0.acksReceived = 0
+        }
+    }
+
+    private func updateTelemetry(_ body: (inout RiderLinkTelemetry) -> Void) {
+        statsLock.lock()
+        body(&telemetry)
+        statsLock.unlock()
+    }
+
+    private func setTelemetryReady(_ ready: Bool) {
+        updateTelemetry { $0.ready = ready }
+    }
+
+    private func write(_ payload: String) {
+        guard let c = connection else { return }
+        c.send(content: Data(payload.utf8), completion: .contentProcessed { [weak self] error in
+            guard let self, error != nil, let c = self.connection else { return }
+            self.notifyReady(false)
+            self.notifyStatus("发送失败，重连中…")
+            self.drop(c)
+        })
+    }
+
+    private func drop(_ conn: NWConnection) {
+        guard connection === conn else { return }
+        conn.cancel()
+        connection = nil
+        stateLock.lock()
+        let host = requestedHost
+        let port = requestedPort
+        let active = requestedActive
+        stateLock.unlock()
+        if active {
+            scheduleRetry(host: host, port: port)
+        }
+    }
+
+    private func scheduleRetry(host: String, port: UInt16) {
+        retryWork?.cancel()
+        stateLock.lock()
+        let still = requestedActive && requestedHost == host && requestedPort == port
+        stateLock.unlock()
+        guard still, !host.isEmpty, port > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            stateLock.lock()
+            let still = self.requestedActive && self.requestedHost == host && self.requestedPort == port
+            stateLock.unlock()
+            guard still, self.connection == nil else { return }
+            self.targetHost = host
+            self.targetPort = port
+            self.openConnection(host: host, port: port)
+        }
+        retryWork = work
+        queue.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    private func notifyReady(_ ready: Bool) {
+        stateLock.lock()
+        let changed = readyFlag != ready
+        readyFlag = ready
+        stateLock.unlock()
+        setTelemetryReady(ready)
+        if changed { deliverReady(ready) }
+    }
+
+    private func deliverReady(_ ready: Bool) {
+        guard let onReady else { return }
+        DispatchQueue.main.async { onReady(ready) }
+    }
+
+    private func notifyStatus(_ text: String) {
+        guard lastStatus != text else { return }
+        lastStatus = text
+        updateTelemetry { $0.status = text }
+        guard let onStatus else { return }
+        DispatchQueue.main.async { onStatus(text) }
+    }
+}
+
 // MARK: - 引擎
 
 /// 悬浮球专用输入：只在有效按键/摇杆/扳机时更新，避免原始报文噪声触发 SwiftUI 重绘。
@@ -681,6 +1152,8 @@ final class Engine: ObservableObject {
     @Published var slowScale = 0.35
     @Published var fastScale = 1.8
     @Published var showHUD = true
+    /// 手柄功能键唤出的按键映射速查浮层（再按一次关闭）。
+    @Published var showKeymapOverlay = false
     @Published var autoSwitchProfiles = true
     @Published var activeProfileID = ActionProfile.builtInID(.mouse)
     @Published var profiles: [ActionProfile] = []
@@ -690,9 +1163,18 @@ final class Engine: ObservableObject {
     @Published var batteryEstimatePercent: Int?
     @Published var deviceName = "未检测到手柄"
     @Published var transport = "—"
+    // MARK: Rider-Pi 机器人
+    @Published var riderHost = "192.168.1.100"
+    @Published var riderPort = 6001
+    @Published var riderLinkReady = false
+    @Published var riderLinkStatus = "未连接"
+    @Published var riderArmed = false
+    @Published var riderHeight = 85.0
+    @Published var riderRoll = 0.0
     let hudInput = HUDInputModel()
     let testerData = TesterDataModel()
     private var hud: HUDController?
+    private var keymapPanel: KeymapPanelController?
 
     private let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
     private let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
@@ -705,6 +1187,22 @@ final class Engine: ObservableObject {
 
     private var timer: DispatchSourceTimer?
     private let gameBridge = GameBridge()
+    private let riderLink = RiderLink()
+    private let riderStateLock = NSLock()
+    private var riderHostName = "192.168.1.100"      // guarded by riderStateLock
+    private var riderPortNumber: UInt16 = 6001       // guarded by riderStateLock
+    private var riderArmedFlag = false               // guarded by riderStateLock
+    private var riderHeightTarget = 85.0             // guarded by riderStateLock
+    private var riderRollTarget = 0.0                // guarded by riderStateLock
+    private var riderLastSendTime = CACurrentMediaTime() - 1   // guarded by riderStateLock
+    private var riderForceSend = false               // guarded by riderStateLock
+    private let riderTelemetryLock = NSLock()
+    private var riderNextSeq = 1
+    private var riderPendingCommands: [Int: RiderPendingCommand] = [:]  // guarded by riderTelemetryLock
+    private var riderActionStats: [String: RiderActionStat] = [:]       // guarded by riderTelemetryLock
+    private var riderLastCommand: RiderLastCommand?       // guarded by riderTelemetryLock
+    private var riderLastTelemetryPush = CACurrentMediaTime() - 1
+    private static let riderTelemetryEndpoint = URL(string: "http://127.0.0.1:6002/api/gamepad/telemetry")!
     /// 防止 App Nap 与定时器合并：本 App 必须在后台持续以 8ms 节奏处理输入，
     /// 否则系统会在其他 App 在前台时把 tick 延迟到几十上百毫秒，表现为光标间歇卡顿。
     private var controlActivity: NSObjectProtocol?
@@ -768,7 +1266,10 @@ final class Engine: ObservableObject {
     private var profileActionMaps: [String: [PadTrigger: ModeAction]] = [:]
     private let tickMapLock = NSLock()
     private var tickProfileID = ActionProfile.builtInID(.mouse)   // guarded by tickMapLock
+    private var tickMode = PadMode.mouse                          // guarded by tickMapLock
     private var tickActionMap: [PadTrigger: ModeAction] = [:]     // guarded by tickMapLock
+    private var tickProfileName = "鼠标"                          // guarded by tickMapLock
+    private var tickProfileEntries: [RiderTelemetryAction] = []   // guarded by tickMapLock
     private var appObserver: NSObjectProtocol?
     private var activeModeActions: [Int: ModeAction] = [:]
     private var slowHeld = false
@@ -820,6 +1321,27 @@ final class Engine: ObservableObject {
         if let v = d.object(forKey: "fastScale") as? Double { fastScale = v }
         if let v = d.object(forKey: "showHUD") as? Bool { showHUD = v }
         if let v = d.object(forKey: "autoSwitchProfiles") as? Bool { autoSwitchProfiles = v }
+        if let v = d.string(forKey: "riderHost") { riderHost = v }
+        if d.object(forKey: "riderPort") != nil {
+            let p = d.integer(forKey: "riderPort")
+            if p > 0, p <= 65535 { riderPort = p }
+        }
+        riderStateLock.lock()
+        riderHostName = riderHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        riderPortNumber = UInt16(riderPort)
+        riderStateLock.unlock()
+        riderLink.onReady = { [weak self] ready in
+            guard let self else { return }
+            if self.riderLinkReady != ready { self.riderLinkReady = ready }
+            if !ready { self.resetRiderState(stopLink: false) }
+        }
+        riderLink.onStatus = { [weak self] text in
+            guard let self else { return }
+            if self.riderLinkStatus != text { self.riderLinkStatus = text }
+        }
+        riderLink.onAck = { [weak self] seq, receivedAt in
+            self?.handleRiderAck(seq: seq, at: receivedAt)
+        }
 
         if d.bool(forKey: Self.batteryCalibratedKey) {
             batteryEstimateCalibrated = true
@@ -873,6 +1395,7 @@ final class Engine: ObservableObject {
     }
 
     deinit {
+        riderLink.stop()
         if let controlActivity { ProcessInfo.processInfo.endActivity(controlActivity) }
         NotificationCenter.default.removeObserver(self)
         if let appObserver { NSWorkspace.shared.notificationCenter.removeObserver(appObserver) }
@@ -1001,6 +1524,206 @@ final class Engine: ObservableObject {
     func setAutoSwitch(_ on: Bool) {
         autoSwitchProfiles = on
         saveProfiles()
+    }
+
+    // MARK: Rider-Pi 机器人
+
+    func setRiderHost(_ value: String) {
+        if riderHost != value { riderHost = value }
+        UserDefaults.standard.set(value, forKey: "riderHost")
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        riderStateLock.lock()
+        riderHostName = trimmed
+        riderStateLock.unlock()
+    }
+
+    func setRiderPort(_ value: Int) {
+        let clamped = min(max(value, 1), 65535)
+        if riderPort != clamped { riderPort = clamped }
+        UserDefaults.standard.set(clamped, forKey: "riderPort")
+        riderStateLock.lock()
+        riderPortNumber = UInt16(clamped)
+        riderStateLock.unlock()
+    }
+
+    private func driveRider(_ s: PadState) {
+        riderStateLock.lock()
+        let host = riderHostName
+        let port = Int(riderPortNumber)
+        riderStateLock.unlock()
+        riderLink.configure(host: host, port: port)
+        guard riderLink.isReady else { return }
+        riderStateLock.lock()
+        let now = CACurrentMediaTime()
+        let force = riderForceSend
+        let due = force || now - riderLastSendTime >= 0.02
+        if !due {
+            riderStateLock.unlock()
+            return
+        }
+        riderForceSend = false
+        riderLastSendTime = now
+        let armed = riderArmedFlag
+        let height = riderHeightTarget
+        let roll = riderRollTarget
+        riderStateLock.unlock()
+        let speedScale = slowHeld ? slowScale : (fastHeld ? fastScale : 1.0)
+        let fwd = max(-1.0, min(1.0, -riderNorm(s.ly) * speedScale))
+        let turn = max(-1.0, min(1.0, riderNorm(s.rx) * speedScale))
+        let seq = nextPendingRiderSeq(at: now)
+        riderLink.send(fwd: fwd, turn: turn, height: height, roll: roll, armed: armed, seq: seq)
+    }
+
+    private func applyRiderCommand(_ cmd: RiderCommand, action act: ModeAction) {
+        let startedAt = CACurrentMediaTime()
+        switch cmd {
+        case .arm:
+            guard riderLink.isReady else {
+                action("机器人未连接")
+                return
+            }
+            let cur = state()
+            let centered = abs(norm(cur.ly)) <= 0.1 && abs(norm(cur.rx)) <= 0.1
+            guard centered else {
+                action("请先回中摇杆")
+                return
+            }
+            riderStateLock.lock()
+            riderArmedFlag = true
+            riderForceSend = true
+            riderStateLock.unlock()
+            publishRiderState()
+            action("机器人解锁")
+        case .stop:
+            riderStateLock.lock()
+            riderArmedFlag = false
+            riderHeightTarget = 85.0
+            riderRollTarget = 0.0
+            riderForceSend = true
+            riderStateLock.unlock()
+            publishRiderState()
+            action("机器人急停")
+        case .neutral:
+            riderStateLock.lock()
+            riderHeightTarget = 85.0
+            riderRollTarget = 0.0
+            riderForceSend = true
+            riderStateLock.unlock()
+            publishRiderState()
+            action("姿态回中")
+        case .heightUp:
+            adjustRiderHeight(5)
+        case .heightDown:
+            adjustRiderHeight(-5)
+        case .rollLeft:
+            adjustRiderRoll(-5)
+        case .rollRight:
+            adjustRiderRoll(5)
+        }
+        recordRiderCommand(act, startedAt: startedAt)
+    }
+
+    private func recordRiderCommand(_ act: ModeAction, startedAt: TimeInterval) {
+        guard riderLink.isReady else { return }
+        riderTelemetryLock.lock()
+        defer { riderTelemetryLock.unlock() }
+        let now = CACurrentMediaTime()
+        riderPendingCommands = riderPendingCommands.filter { now - $0.value.startedAt < 5.0 }
+        if riderNextSeq > 2_000_000_000 { riderNextSeq = 1 }
+        while riderPendingCommands[riderNextSeq] != nil { riderNextSeq += 1 }
+        let seq = riderNextSeq
+        riderNextSeq += 1
+        riderPendingCommands[seq] = RiderPendingCommand(actionID: act.id, title: act.title,
+                                                        startedAt: startedAt, sentAt: nil)
+    }
+
+    private func nextPendingRiderSeq(at now: TimeInterval) -> Int? {
+        riderTelemetryLock.lock()
+        defer { riderTelemetryLock.unlock() }
+        var chosen: Int?
+        var oldest = TimeInterval.greatestFiniteMagnitude
+        for (seq, command) in riderPendingCommands where command.sentAt == nil {
+            if command.startedAt < oldest {
+                oldest = command.startedAt
+                chosen = seq
+            }
+        }
+        if let chosen {
+            riderPendingCommands[chosen]?.sentAt = now
+        }
+        return chosen
+    }
+
+    private func handleRiderAck(seq: Int, at receivedAt: TimeInterval) {
+        riderTelemetryLock.lock()
+        defer { riderTelemetryLock.unlock() }
+        guard let command = riderPendingCommands.removeValue(forKey: seq) else { return }
+        let latency = max(0, (receivedAt - command.startedAt) * 1000)
+        var stat = riderActionStats[command.actionID] ?? RiderActionStat(
+            last: latency, total: 0, minimum: latency, maximum: latency, count: 0, lastAt: receivedAt)
+        stat.last = latency
+        stat.total += latency
+        stat.minimum = min(stat.minimum, latency)
+        stat.maximum = max(stat.maximum, latency)
+        stat.count += 1
+        stat.lastAt = receivedAt
+        riderActionStats[command.actionID] = stat
+        riderLastCommand = RiderLastCommand(actionID: command.actionID, title: command.title,
+                                            latencyMs: latency, at: receivedAt)
+    }
+
+    private func clearRiderPendingCommands() {
+        riderTelemetryLock.lock()
+        riderPendingCommands.removeAll()
+        riderTelemetryLock.unlock()
+    }
+
+    private func adjustRiderHeight(_ delta: Double) {
+        riderStateLock.lock()
+        let h = min(115.0, max(75.0, riderHeightTarget + delta))
+        riderHeightTarget = h
+        riderForceSend = true
+        riderStateLock.unlock()
+        publishRiderState()
+        action(String(format: "身高 %.0f", h))
+    }
+
+    private func adjustRiderRoll(_ delta: Double) {
+        riderStateLock.lock()
+        let r = min(17.0, max(-17.0, riderRollTarget + delta))
+        riderRollTarget = r
+        riderForceSend = true
+        riderStateLock.unlock()
+        publishRiderState()
+        action(String(format: "侧倾 %.0f°", r))
+    }
+
+    /// 断开或退出 Rider 模式时把目标恢复为安全值。
+    private func resetRiderState(stopLink: Bool) {
+        riderStateLock.lock()
+        let changed = riderArmedFlag || riderHeightTarget != 85.0 || riderRollTarget != 0.0
+        riderArmedFlag = false
+        riderHeightTarget = 85.0
+        riderRollTarget = 0.0
+        if changed { riderForceSend = true }
+        riderStateLock.unlock()
+        clearRiderPendingCommands()
+        if stopLink { riderLink.stop() }
+        if changed { publishRiderState() }
+    }
+
+    private func publishRiderState() {
+        riderStateLock.lock()
+        let armed = riderArmedFlag
+        let height = riderHeightTarget
+        let roll = riderRollTarget
+        riderStateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.riderArmed != armed { self.riderArmed = armed }
+            if self.riderHeight != height { self.riderHeight = height }
+            if self.riderRoll != roll { self.riderRoll = roll }
+        }
     }
 
     // MARK: 配置管理
@@ -1149,17 +1872,160 @@ final class Engine: ObservableObject {
     }
 
     private func publishTickMap() {
-        let map = profileActionMaps[activeProfileID] ?? [:]
+        let profile = profiles.first(where: { $0.id == activeProfileID })
+            ?? profiles.first
+            ?? ActionProfile.builtIn(.mouse)
+        let mode = profile.baseMode
+        var map: [PadTrigger: ModeAction] = [:]
+        var entries: [RiderTelemetryAction] = []
+        for action in profile.actions {
+            let trigger = profile.trigger(for: action)
+            guard trigger.button != 0 else { continue }
+            map[trigger] = action
+            let category: String
+            let transport: String
+            switch action.kind {
+            case .rider:
+                category = "rider"
+                transport = "robot"
+            case .slow, .fast:
+                category = mode == .rider ? "rider" : "mode"
+                transport = "local"
+            case .layer, .hold:
+                category = "system"
+                transport = "local"
+            case .custom:
+                category = "custom"
+                transport = "local"
+            default:
+                category = "mode"
+                transport = "local"
+            }
+            entries.append(RiderTelemetryAction(
+                id: action.id, title: action.title, shortcut: action.shortcut,
+                trigger: trigger.label, category: category, transport: transport))
+        }
+        if mode == .rider {
+            entries.insert(RiderTelemetryAction(
+                id: "stickForward", title: "前进 / 后退", shortcut: "左摇杆",
+                trigger: "左摇杆", category: "stick", transport: "stream"), at: 0)
+            entries.insert(RiderTelemetryAction(
+                id: "stickTurn", title: "左右转向", shortcut: "右摇杆",
+                trigger: "右摇杆", category: "stick", transport: "stream"), at: 1)
+        }
         tickMapLock.lock()
         tickProfileID = activeProfileID
+        tickMode = mode
         tickActionMap = map
+        tickProfileName = profile.name
+        tickProfileEntries = entries
         tickMapLock.unlock()
     }
 
-    private func tickState() -> (String, [PadTrigger: ModeAction]) {
+    private func tickState() -> (String, PadMode, [PadTrigger: ModeAction]) {
         tickMapLock.lock()
         defer { tickMapLock.unlock() }
-        return (tickProfileID, tickActionMap)
+        return (tickProfileID, tickMode, tickActionMap)
+    }
+
+    private func tickTelemetrySnapshot() -> (String, String, PadMode, [RiderTelemetryAction]) {
+        tickMapLock.lock()
+        defer { tickMapLock.unlock() }
+        return (tickProfileID, tickProfileName, tickMode, tickProfileEntries)
+    }
+
+    private func pushRiderTelemetryIfDue() {
+        let now = CACurrentMediaTime()
+        guard now - riderLastTelemetryPush >= 0.5 else { return }
+        riderLastTelemetryPush = now
+        let (profileID, profileName, mode, entries) = tickTelemetrySnapshot()
+        let link = riderLink.linkTelemetry
+        riderTelemetryLock.lock()
+        let stats = riderActionStats
+        let pendingCount = riderPendingCommands.count
+        let last = riderLastCommand
+        riderTelemetryLock.unlock()
+        riderStateLock.lock()
+        let host = riderHostName
+        let port = Int(riderPortNumber)
+        riderStateLock.unlock()
+        let modeKey: String
+        switch mode {
+        case .mouse: modeKey = "mouse"
+        case .browser: modeKey = "browser"
+        case .media: modeKey = "media"
+        case .rider: modeKey = "rider"
+        }
+        let actions: [[String: Any]] = entries.map { entry in
+            var item: [String: Any] = [
+                "id": entry.id, "title": entry.title, "shortcut": entry.shortcut,
+                "trigger": entry.trigger, "category": entry.category, "transport": entry.transport
+            ]
+            if let stat = stats[entry.id] {
+                item["latency_ms"] = stat.last
+                item["latency_avg_ms"] = stat.average
+                item["latency_min_ms"] = stat.minimum
+                item["latency_max_ms"] = stat.maximum
+                item["latency_count"] = stat.count
+            }
+            return item
+        }
+        var linkDict: [String: Any] = [
+            "ready": link.ready,
+            "status": link.status,
+            "loss_percent": link.lossPercent,
+            "pings_sent": link.pingsSent,
+            "pongs_received": link.pongsReceived,
+            "pings_lost": link.pingsLost,
+            "frames_sent": link.framesSent,
+            "commands_sent": link.commandsSent,
+            "acks_received": link.acksReceived
+        ]
+        if let value = link.rttLastMs { linkDict["rtt_last_ms"] = value }
+        if let value = link.rttAvgMs { linkDict["rtt_avg_ms"] = value }
+        if let value = link.rttMinMs { linkDict["rtt_min_ms"] = value }
+        if let value = link.rttMaxMs { linkDict["rtt_max_ms"] = value }
+        if let value = link.jitterMs { linkDict["jitter_ms"] = value }
+        let effectiveScale = slowHeld ? slowScale : (fastHeld ? fastScale : 1.0)
+        let modifiers: [String: Any] = [
+            "slow": slowHeld, "fast": fastHeld,
+            "slow_scale": slowScale, "fast_scale": fastScale,
+            "effective_scale": effectiveScale
+        ]
+        var payload: [String: Any] = [
+            "v": 1,
+            "at": Date().timeIntervalSince1970,
+            "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?",
+            "connected": connected,
+            "trusted": trusted,
+            "enabled": enabled,
+            "device": ["name": deviceName, "transport": transport],
+            "profile": [
+                "id": profileID, "name": profileName, "mode": modeKey,
+                "mode_title": mode.title, "is_rider": mode == .rider
+            ],
+            "link": linkDict,
+            "link_host": host,
+            "link_port": port,
+            "modifiers": modifiers,
+            "actions": actions,
+            "pending_commands": pendingCount,
+            "send_interval_ms": 20
+        ]
+        if let last {
+            payload["last_command"] = [
+                "action_id": last.actionID, "title": last.title,
+                "latency_ms": last.latencyMs,
+                "age_ms": max(0, (now - last.at) * 1000)
+            ]
+        }
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        var request = URLRequest(url: Self.riderTelemetryEndpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        request.timeoutInterval = 0.8
+        URLSession.shared.dataTask(with: request).resume()
     }
 
     private func saveProfiles() {
@@ -1634,6 +2500,8 @@ final class Engine: ObservableObject {
         let s = state()
         publishTester(s, now: now)
         let homeDown = s.buttons.contains(13)
+        let (pid, tickModeNow, actionMap) = tickState()
+        pushRiderTelemetryIfDue()
 
         // 网页（恒大之家探索模式等）正在前台使用时，暂停所有键鼠输出。
         // 先释放已经按住的鼠标键/键盘键，再把当前按键状态同步给边沿检测，
@@ -1722,7 +2590,6 @@ final class Engine: ObservableObject {
         }
 
         // 配置切换时把按着的按键弹起来，避免卡在按下状态
-        let (pid, actionMap) = tickState()
         if pid != lastProfileSeen {
             lastProfileSeen = pid
             releaseAllHeld()
@@ -1742,6 +2609,7 @@ final class Engine: ObservableObject {
             prevDirs = hatDirections(s.hat)
             homeDownAt = nil
             homeLongFired = false
+            if tickModeNow == .rider { resetRiderState(stopLink: true) }
         } else {
             captureLocked = false
         }
@@ -1749,14 +2617,16 @@ final class Engine: ObservableObject {
         // M1+M2 同时按住时不再算作 M1/M2 的层键，避免触发 M1/M2 + 其他键的组合（复制、截图等）。
         let bothPaddles = s.buttons.contains(14) && s.buttons.contains(15)
         let layerKey = bothPaddles ? 0 : (s.buttons.contains(14) ? 14 : (s.buttons.contains(15) ? 15 : 0))
-        if layerKey == 15 {
-            r3Stick(s)
-        } else if layerKey == 14 {
-            // M1 层：左摇杆照常移动光标，右摇杆横向滚动
-            moveMouse(s, horizontalOnly: true)
-        } else {
-            // 任何模式都保留光标移动（模式只换按键映射），右摇杆滚动
-            moveMouse(s)
+        if tickModeNow != .rider {
+            if layerKey == 15 {
+                r3Stick(s)
+            } else if layerKey == 14 {
+                // M1 层：左摇杆照常移动光标，右摇杆横向滚动
+                moveMouse(s, horizontalOnly: true)
+            } else {
+                // 除 Rider 模式外保留光标移动（模式只换按键映射），右摇杆滚动
+                moveMouse(s)
+            }
         }
 
         // 捕获期间不触发普通按键，等绑定完成（或取消）后恢复
@@ -1835,6 +2705,10 @@ final class Engine: ObservableObject {
                 }
             }
             for d in removedDirs { releaseTrigger(PadTrigger(mods: [], button: d)) }
+        }
+
+        if tickModeNow == .rider {
+            driveRider(s)
         }
     }
 
@@ -2026,6 +2900,14 @@ final class Engine: ObservableObject {
         return (x < 0 ? -1 : 1) * (abs(x) - dz) / (1 - dz)
     }
 
+    /// Rider 需要比鼠标更灵敏的中心响应；保留用户调小的死区值。
+    private func riderNorm(_ v: Int) -> Double {
+        let x = Double(v - 128) / 127.0
+        let dz = min(deadzone, 0.06)
+        if abs(x) <= dz { return 0 }
+        return (x < 0 ? -1 : 1) * (abs(x) - dz) / (1 - dz)
+    }
+
     private func hatDirections(_ hat: Int) -> Set<Int> {
         switch hat {
         case 0: return [ModeActions.dirUp]
@@ -2126,6 +3008,7 @@ final class Engine: ObservableObject {
         slowHeld = false
         fastHeld = false
         deleteRepeatNext = nil
+        resetRiderState(stopLink: true)
     }
 
     private func leftDown() {
@@ -2245,6 +3128,8 @@ final class Engine: ObservableObject {
             }
         case .hold(let code, let flags):
             if down { holdKeyDown(code, flags); action(act.title) } else { holdKeyUp(code, flags) }
+        case .rider(let cmd):
+            if down { applyRiderCommand(cmd, action: act) }
         case .custom(let kind):
             if down { performCustom(kind); action(act.title) }
         }
@@ -2392,6 +3277,9 @@ final class Engine: ObservableObject {
         case .spaceLeft: osaKey(123, ["control"]); action("左移桌面")
         case .spaceRight: osaKey(124, ["control"]); action("右移桌面")
         case .appWindows: osaKey(125, ["control"]); action("应用窗口")
+        case .keymap:
+            // 手柄输入在 tickQueue 上，UI 状态必须回主线程切换。
+            DispatchQueue.main.async { [weak self] in self?.toggleKeymapOverlay() }
         }
     }
 
@@ -2415,7 +3303,7 @@ final class Engine: ObservableObject {
 
     private func mediaKey(_ k: Int32) {
         for down in [true, false] {
-            let data1 = Int((k << 16) | ((down ? 0xA00 : 0xB00) << 8))
+            let data1 = Int((k << 16) | ((down ? 0xA : 0xB) << 8))
             if let e = NSEvent.otherEvent(with: NSEvent.EventType.systemDefined, location: NSPoint.zero,
                                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                windowNumber: 0, context: nil, subtype: 8, data1: data1, data2: -1) {
@@ -2460,6 +3348,15 @@ final class Engine: ObservableObject {
         let h = HUDController()
         h.attach(engine: self)
         hud = h
+        let k = KeymapPanelController()
+        k.attach(engine: self)
+        keymapPanel = k
+    }
+
+    /// 供手柄功能键 / 菜单栏调用：切换映射速查浮层。
+    func toggleKeymapOverlay() {
+        showKeymapOverlay.toggle()
+        lastActivity = Date()
     }
 }
 
@@ -2892,7 +3789,10 @@ struct ControlPanelView: View {
     @State private var customEditor: CustomActionEditorRequest?
 
     private var stickRows: [(String, String)] {
-        [("左摇杆", "移动鼠标"), ("右摇杆", "滚动")]
+        if engine.mode == .rider {
+            return [("左摇杆", "前进 / 后退"), ("右摇杆", "左右转向")]
+        }
+        return [("左摇杆", "移动鼠标"), ("右摇杆", "滚动")]
     }
 
     var body: some View {
@@ -2901,7 +3801,11 @@ struct ControlPanelView: View {
                 header
                 enableRow
                 profilePanel
-                if engine.mode != .media { slidersPanel }
+                if engine.mode == .rider {
+                    riderPanel
+                } else if engine.mode != .media {
+                    slidersPanel
+                }
                 mappingPanel
                 customActionsPanel
                 appRulesPanel
@@ -3032,6 +3936,65 @@ struct ControlPanelView: View {
         .background(panel())
     }
 
+    private var riderPanel: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Text("RIDER-PI 机器人")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(1.2)
+                    .foregroundStyle(Color.white.opacity(0.38))
+                Spacer()
+                Circle()
+                    .fill(engine.riderLinkReady ? Color.green : Color.orange)
+                    .frame(width: 6, height: 6)
+                Text(engine.riderLinkStatus)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.5))
+            }
+            HStack(spacing: 6) {
+                Text("地址")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.45))
+                TextField("192.168.1.100", text: Binding(
+                    get: { engine.riderHost },
+                    set: { engine.setRiderHost($0) }))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(width: 150)
+                Text("端口")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.45))
+                TextField("6001", value: Binding(
+                    get: { engine.riderPort },
+                    set: { engine.setRiderPort($0) }), format: .number)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(width: 64)
+            }
+            HStack(spacing: 10) {
+                Text(engine.riderArmed ? "已解锁" : (engine.riderLinkReady ? "待机 · 按 A 解锁" : "未连接"))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(engine.riderArmed
+                                     ? Color(red: 1.0, green: 0.55, blue: 0.35)
+                                     : Color.white.opacity(0.75))
+                Text(String(format: "身高 %.0f", engine.riderHeight))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.5))
+                Text(String(format: "侧倾 %.0f°", engine.riderRoll))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.5))
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("左摇杆 前进/后退 · 右摇杆 转向 · A 解锁 · B 急停 · Y 回中 · 十字键 升高/降低/左倾/右倾")
+                Text("安全：松手、断连、暂停或切走配置后 0.3 秒内自动停止；首次实测请架空轮子、低速开始。")
+            }
+            .font(.system(size: 9, design: .monospaced))
+            .foregroundStyle(Color.white.opacity(0.3))
+        }
+        .padding(12)
+        .background(panel())
+    }
+
     private var mappingPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -3061,13 +4024,26 @@ struct ControlPanelView: View {
                                target: .profile(engine.activeProfileID, action.id))
                 }
             }
-            Text("点「修改」后按下手柄按键即可更换；可按单键、先按住 M1 / M2 再按另一个键，或同时按 M1 + M2；冲突自动交换")
-                .font(.system(size: 9, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.28))
+            VStack(alignment: .leading, spacing: 3) {
+                Text("点「修改」后按下手柄按键即可更换；可按单键、先按住 M1 / M2 再按另一个键，或同时按 M1 + M2；冲突自动交换")
+                Text(keymapHint)
+                    .foregroundStyle(Color(red: 0.36, green: 0.92, blue: 0.78).opacity(0.55))
+            }
+            .font(.system(size: 9, design: .monospaced))
+            .foregroundStyle(Color.white.opacity(0.28))
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(panel())
+    }
+
+    /// 提示文字跟随当前配置里「显示按键映射」实际绑定的键，改绑后仍然准确。
+    private var keymapHint: String {
+        guard let action = engine.currentModeActions.first(where: { $0.id == "sys.keymap" }) else { return "" }
+        let t = engine.trigger(for: action)
+        return t.button == 0
+            ? "映射速查未绑定按键：在上方找到「显示按键映射」重新绑定，或点「恢复默认」"
+            : "按 \(t.label) 可随时唤出映射速查浮层，再按一次收起"
     }
 
     @ViewBuilder
@@ -4191,6 +5167,7 @@ struct FloatingBallView: View {
         case .mouse: return Color(red: 0.30, green: 0.95, blue: 0.84)
         case .browser: return Color(red: 0.44, green: 0.72, blue: 1.0)
         case .media: return Color(red: 1.0, green: 0.68, blue: 0.34)
+        case .rider: return Color(red: 1.0, green: 0.48, blue: 0.36)
         }
     }
 
@@ -4199,6 +5176,7 @@ struct FloatingBallView: View {
         case .mouse: return Color(red: 0.16, green: 0.55, blue: 0.95)
         case .browser: return Color(red: 0.66, green: 0.42, blue: 1.0)
         case .media: return Color(red: 1.0, green: 0.36, blue: 0.58)
+        case .rider: return Color(red: 0.95, green: 0.25, blue: 0.50)
         }
     }
 
@@ -4207,6 +5185,7 @@ struct FloatingBallView: View {
         case .mouse: return "cursorarrow"
         case .browser: return "globe"
         case .media: return "music.note"
+        case .rider: return "car.fill"
         }
     }
 
@@ -4214,6 +5193,10 @@ struct FloatingBallView: View {
         if engine.gameHolding { return "游戏直通" }
         if engine.webOverride { return "已收回控制" }
         if !engine.enabled { return "已暂停 · 长按 Home 恢复" }
+        if engine.mode == .rider {
+            if engine.riderArmed { return "机器人已解锁" }
+            return engine.riderLinkReady ? "按 A 解锁" : engine.riderLinkStatus
+        }
         return engine.lastAction == "—" ? "待机" : engine.lastAction
     }
 
@@ -4345,6 +5328,152 @@ final class HUDController {
     }
 }
 
+/// 手柄功能键唤出的映射速查浮层：不抢前台、覆盖所有桌面，内容随当前配置实时更新。
+struct KeymapOverlayView: View {
+    @ObservedObject var engine: Engine
+
+    private let accent = Color(red: 0.36, green: 0.92, blue: 0.78)
+    private let dimmed = Color.white.opacity(0.26)
+
+    private var columns: [GridItem] {
+        [GridItem(.flexible(), spacing: 8),
+         GridItem(.flexible(), spacing: 8),
+         GridItem(.flexible(), spacing: 8)]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "gamecontroller.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(accent)
+                Text("按键映射")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.9))
+                Text("· \(engine.currentProfile.name)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.45))
+                Spacer()
+                PressButton(title: "关闭") { engine.showKeymapOverlay = false }
+            }
+
+            HStack(spacing: 8) {
+                if engine.mode == .rider {
+                    shortcutHint("左摇杆", "前进 / 后退")
+                    shortcutHint("右摇杆", "左右转向")
+                } else {
+                    shortcutHint("左摇杆", "移动鼠标")
+                    shortcutHint("右摇杆", "滚动")
+                }
+                shortcutHint("长按 Home", "切换配置 / 收回网页")
+                Spacer()
+            }
+
+            Divider().background(Color.white.opacity(0.08))
+
+            ScrollView(showsIndicators: true) {
+                LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
+                    ForEach(engine.currentModeActions) { action in
+                        let trigger = engine.trigger(for: action)
+                        let bound = trigger.button != 0
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
+                                Text(trigger.label)
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(bound ? accent : dimmed)
+                                    .lineLimit(1)
+                                Text(action.shortcut)
+                                    .font(.system(size: 9, design: .monospaced))
+                                    .foregroundStyle(dimmed)
+                                    .lineLimit(1)
+                            }
+                            Text(action.title)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(bound ? Color.white.opacity(0.8) : dimmed)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.045)))
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+
+            Text("再按一次功能键或点「关闭」收起 · 到控制面板「当前映射」可修改任意绑定")
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(dimmed)
+        }
+        .padding(14)
+        .frame(width: 760, height: 540)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(Color(red: 0.05, green: 0.06, blue: 0.08, opacity: 0.94))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.12)))
+        )
+    }
+
+    private func shortcutHint(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.6))
+            Text(value)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.35))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(Color.white.opacity(0.05)))
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.07)))
+    }
+}
+
+/// 与悬浮球同样的非激活面板：显示时不改变前台应用，手柄仍可点击浮层上的关闭按钮。
+final class KeymapPanelController {
+    private var panel: NSPanel?
+    private var cancellables: Set<AnyCancellable> = []
+
+    func attach(engine: Engine) {
+        let width: CGFloat = 760
+        let height: CGFloat = 540
+        let host = NSHostingView(rootView: KeymapOverlayView(engine: engine))
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                        styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.level = .statusBar
+        p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = true
+        p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
+        p.isMovableByWindowBackground = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        p.contentView = host
+        if let screen = NSScreen.main {
+            let vf = screen.visibleFrame
+            p.setFrameOrigin(NSPoint(x: vf.midX - width / 2, y: vf.midY - height / 2))
+        }
+        panel = p
+
+        engine.$showKeymapOverlay
+            .combineLatest(engine.$enabled, engine.$gameHolding)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] show, enabled, holding in
+                guard let p = self?.panel else { return }
+                if show && enabled && !holding {
+                    p.orderFrontRegardless()
+                } else {
+                    p.orderOut(nil)
+                }
+            }
+            .store(in: &cancellables)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let engine = Engine()
     private var window: NSWindow?
@@ -4423,6 +5552,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(engine.showHUD, forKey: "showHUD")
     }
 
+    @objc private func toggleKeymapAction() {
+        engine.toggleKeymapOverlay()
+    }
+
     @objc private func resetBatteryEstimateAction() {
         engine.resetBatteryEstimate()
     }
@@ -4483,6 +5616,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hud.target = self
         hud.state = engine.showHUD ? .on : .off
         menu.addItem(hud)
+
+        let keymap = NSMenuItem(title: "按键映射速查", action: #selector(toggleKeymapAction), keyEquivalent: "")
+        keymap.target = self
+        keymap.state = engine.showKeymapOverlay ? .on : .off
+        menu.addItem(keymap)
 
         let resetBattery = NSMenuItem(title: "充满时重置电量估算", action: #selector(resetBatteryEstimateAction), keyEquivalent: "")
         resetBattery.target = self

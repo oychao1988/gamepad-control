@@ -752,8 +752,13 @@ final class RiderLink {
     private var pendingAcks: [Int: TimeInterval] = [:]
     private var pingCounter = 0
     private var lastPingSentAt: TimeInterval = 0
+    private var lastServerActivityAt: TimeInterval = 0
     private let pingInterval: TimeInterval = 0.25
     private let pingTimeout: TimeInterval = 2.0
+    private let healthTimeout: TimeInterval = 3.0
+    private var reconnectCount = 0
+    private var lastConnectLogAt: TimeInterval = 0
+    private var sessionStartedAt: TimeInterval = 0
 
     var onStatus: ((String) -> Void)?
     var onReady: ((Bool) -> Void)?
@@ -789,6 +794,7 @@ final class RiderLink {
         stateLock.unlock()
         setTelemetryReady(false)
         if oldReady { deliverReady(false) }
+        DiagnosticsLog.shared.log("RiderLink 目标 \(trimmed):\(validPort)")
         queue.async { [weak self] in
             self?.reconcile(host: trimmed, port: validPort)
         }
@@ -806,6 +812,7 @@ final class RiderLink {
         setTelemetryReady(false)
         if oldReady { deliverReady(false) }
         guard wasActive || oldReady else { return }
+        DiagnosticsLog.shared.log("RiderLink 停止")
         queue.async { [weak self] in
             self?.reconcile(host: "", port: 0)
         }
@@ -824,6 +831,14 @@ final class RiderLink {
     private func sendOnQueue(fwd: Double, turn: Double, height: Double, roll: Double, armed: Bool, seq: Int?) {
         guard connection != nil else { return }
         let now = CACurrentMediaTime()
+        // 无线链路半开时 TCP 可能长时间不报错；机器人没有回包就主动断开重连。
+        if lastServerActivityAt > 0, now - lastServerActivityAt > healthTimeout {
+            logLink("健康超时：服务器 \(String(format: "%.1f", now - lastServerActivityAt))s 无数据")
+            notifyReady(false)
+            notifyStatus("连接超时，重连中…")
+            if let c = connection { drop(c, reason: "health_timeout") }
+            return
+        }
         prunePending(now: now)
         var pingId: Int?
         if now - lastPingSentAt >= pingInterval {
@@ -908,20 +923,26 @@ final class RiderLink {
             guard let self, let conn, self.connection === conn else { return }
             switch state {
             case .ready:
+                self.lastServerActivityAt = CACurrentMediaTime()
+                self.sessionStartedAt = CACurrentMediaTime()
+                self.logLinkThrottled("已连接 \(host):\(port)（第 \(self.reconnectCount + 1) 次尝试）", force: true)
                 self.notifyReady(true)
                 self.notifyStatus("已连接 \(host):\(port)")
                 self.receive(conn)
             case .waiting(let error):
                 self.notifyReady(false)
                 self.notifyStatus("连接失败：\(error.localizedDescription)")
-                self.drop(conn)
+                self.logLinkThrottled("连接等待/失败 \(host):\(port) \(error.localizedDescription)")
+                self.drop(conn, reason: "waiting: \(error.localizedDescription)")
             case .failed(let error):
                 self.notifyReady(false)
                 self.notifyStatus("连接失败：\(error.localizedDescription)")
-                self.drop(conn)
+                self.logLinkThrottled("连接失败 \(host):\(port) \(error.localizedDescription)")
+                self.drop(conn, reason: "failed: \(error.localizedDescription)")
             case .cancelled:
                 self.notifyReady(false)
                 if self.connection === conn {
+                    self.logLink("连接已取消")
                     self.connection = nil
                     self.scheduleRetry(host: host, port: port)
                 }
@@ -936,11 +957,19 @@ final class RiderLink {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self, weak conn] data, _, isComplete, error in
             guard let self, let conn, self.connection === conn else { return }
             if let data {
+                self.lastServerActivityAt = CACurrentMediaTime()
                 self.parseServerData(data)
             }
             if isComplete || error != nil {
+                let reason: String
+                if let error {
+                    reason = "receive_error: \(error.localizedDescription)"
+                } else {
+                    reason = "peer_closed"
+                }
+                self.logLink("断开：\(reason)")
                 self.notifyReady(false)
-                self.drop(conn)
+                self.drop(conn, reason: reason)
                 return
             }
             self.receive(conn)
@@ -1032,6 +1061,7 @@ final class RiderLink {
         pendingAcks.removeAll()
         pingCounter = 0
         lastPingSentAt = 0
+        lastServerActivityAt = 0
         updateTelemetry {
             $0.rttLastMs = nil
             $0.rttAvgMs = nil
@@ -1062,16 +1092,22 @@ final class RiderLink {
         guard let c = connection else { return }
         c.send(content: Data(payload.utf8), completion: .contentProcessed { [weak self] error in
             guard let self, error != nil, let c = self.connection else { return }
+            let reason = error.map { "send_error: \($0.localizedDescription)" } ?? "send_error"
+            self.logLink("发送失败：\(reason)")
             self.notifyReady(false)
             self.notifyStatus("发送失败，重连中…")
-            self.drop(c)
+            self.drop(c, reason: reason)
         })
     }
 
-    private func drop(_ conn: NWConnection) {
+    private func drop(_ conn: NWConnection, reason: String) {
         guard connection === conn else { return }
         conn.cancel()
         connection = nil
+        let duration = sessionStartedAt > 0 ? CACurrentMediaTime() - sessionStartedAt : 0
+        if duration > 0 {
+            logLink("断开统计：\(reason)，本次连接持续 \(String(format: "%.1f", duration))s")
+        }
         stateLock.lock()
         let host = requestedHost
         let port = requestedPort
@@ -1088,6 +1124,7 @@ final class RiderLink {
         let still = requestedActive && requestedHost == host && requestedPort == port
         stateLock.unlock()
         guard still, !host.isEmpty, port > 0 else { return }
+        reconnectCount += 1
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             stateLock.lock()
@@ -1099,7 +1136,7 @@ final class RiderLink {
             self.openConnection(host: host, port: port)
         }
         retryWork = work
-        queue.asyncAfter(deadline: .now() + 1.0, execute: work)
+        queue.asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 
     private func notifyReady(_ ready: Bool) {
@@ -1123,9 +1160,245 @@ final class RiderLink {
         guard let onStatus else { return }
         DispatchQueue.main.async { onStatus(text) }
     }
+
+    /// 链路事件日志：附带当前统计，便于判断断线前链路健康度。
+    private func logLink(_ message: String) {
+        let t = linkTelemetry
+        let rtt = t.rttLastMs.map { String(format: "%.1fms", $0) } ?? "n/a"
+        DiagnosticsLog.shared.log(String(
+            format: "RiderLink %@ | ready=%@ status=%@ rtt=%@ avg=%@ max=%@ jitter=%@ loss=%.1f%% pings=%d/%d lost=%d frames=%d cmds=%d acks=%d",
+            message, t.ready ? "true" : "false", t.status, rtt,
+            t.rttAvgMs.map { String(format: "%.1fms", $0) } ?? "n/a",
+            t.rttMaxMs.map { String(format: "%.1fms", $0) } ?? "n/a",
+            t.jitterMs.map { String(format: "%.1fms", $0) } ?? "n/a",
+            t.lossPercent, t.pongsReceived, t.pingsSent, t.pingsLost,
+            t.framesSent, t.commandsSent, t.acksReceived
+        ))
+    }
+
+    private func logLinkThrottled(_ message: String, force: Bool = false) {
+        let now = CACurrentMediaTime()
+        guard force || now - lastConnectLogAt >= 5.0 else { return }
+        lastConnectLogAt = now
+        logLink(message)
+    }
 }
 
 // MARK: - 引擎
+
+/// 独立于 TCP 的 ping 探测：区分 WiFi/路由层和机器人服务层。
+final class PingProbe {
+    let label: String
+    let host: String
+    private let lock = NSLock()
+    private let timerQueue = DispatchQueue(label: "local.oychao.gamepad.ping.timer")
+    private let workQueue = DispatchQueue(label: "local.oychao.gamepad.ping.work", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var running = false
+    private var sent = 0
+    private var received = 0
+    private var rttSamples: [Double] = []
+    private var rttLast: Double?
+    private var rttAvg: Double?
+    private var rttMax: Double?
+    private var consecutiveFailures = 0
+    private var lastFailureLogAt: TimeInterval = 0
+
+    init(label: String, host: String) {
+        self.label = label
+        self.host = host
+    }
+
+    func start() {
+        timerQueue.async { [weak self] in
+            guard let self, self.timer == nil else { return }
+            let t = DispatchSource.makeTimerSource(queue: self.timerQueue)
+            t.schedule(deadline: .now(), repeating: 1.0, leeway: .milliseconds(100))
+            t.setEventHandler { [weak self] in self?.probeOnce() }
+            self.timer = t
+            t.resume()
+        }
+    }
+
+    func stop() {
+        timerQueue.async { [weak self] in
+            self?.timer?.cancel()
+            self?.timer = nil
+        }
+    }
+
+    private func probeOnce() {
+        lock.lock()
+        if running {
+            lock.unlock()
+            return
+        }
+        running = true
+        lock.unlock()
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let rtt = self.runPing()
+            var failureCount = 0
+            var shouldLogFailure = false
+            var shouldLogRecovery = false
+            self.lock.lock()
+            self.running = false
+            self.sent += 1
+            if let rtt {
+                self.received += 1
+                self.rttLast = rtt
+                self.rttSamples.append(rtt)
+                if self.rttSamples.count > 60 { self.rttSamples.removeFirst(self.rttSamples.count - 60) }
+                self.rttAvg = self.rttSamples.reduce(0, +) / Double(self.rttSamples.count)
+                self.rttMax = self.rttSamples.max()
+                if self.consecutiveFailures >= 3 { shouldLogRecovery = true }
+                self.consecutiveFailures = 0
+            } else {
+                self.consecutiveFailures += 1
+                failureCount = self.consecutiveFailures
+                let now = CACurrentMediaTime()
+                if failureCount == 3 || (failureCount > 3 && now - self.lastFailureLogAt >= 30) {
+                    shouldLogFailure = true
+                    self.lastFailureLogAt = now
+                }
+            }
+            self.lock.unlock()
+            if shouldLogFailure {
+                DiagnosticsLog.shared.log("网络探测 \(self.label)(\(self.host)) 连续丢包 \(failureCount) 次")
+            }
+            if shouldLogRecovery {
+                DiagnosticsLog.shared.log("网络探测恢复 \(self.label)(\(self.host)) rtt=\(String(format: "%.1f", rtt ?? 0))ms")
+            }
+        }
+    }
+
+    private func runPing() -> Double? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/sbin/ping")
+        p.arguments = ["-c", "1", "-W", "1000", "-n", host]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        let text = String(data: data, encoding: .utf8) ?? ""
+        if let r = text.range(of: "time=") {
+            let rest = text[r.upperBound...]
+            let num = rest.prefix { $0.isNumber || $0 == "." }
+            if let v = Double(num) { return v }
+        }
+        if text.contains("time<") { return 1.0 }
+        return nil
+    }
+
+    func snapshot() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let lost = max(0, sent - received)
+        let completed = received + lost
+        var d: [String: Any] = [
+            "host": host,
+            "sent": sent,
+            "received": received,
+            "lost": lost,
+            "loss_percent": completed > 0 ? Double(lost) / Double(completed) * 100 : 0
+        ]
+        if let rttLast { d["rtt_last_ms"] = rttLast }
+        if let rttAvg { d["rtt_avg_ms"] = rttAvg }
+        if let rttMax { d["rtt_max_ms"] = rttMax }
+        return d
+    }
+}
+
+final class NetworkProbe {
+    private let lock = NSLock()
+    private var robotProbe: PingProbe?
+    private var gatewayProbe: PingProbe?
+    private let discoveryQueue = DispatchQueue(label: "local.oychao.gamepad.network.discovery", qos: .utility)
+
+    func start(host: String) {
+        updateRobot(host: host)
+        discoverGateway()
+    }
+
+    func updateRobot(host: String) {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            stop()
+            return
+        }
+        lock.lock()
+        if robotProbe?.host == trimmed {
+            lock.unlock()
+            return
+        }
+        let old = robotProbe
+        let probe = PingProbe(label: "robot", host: trimmed)
+        robotProbe = probe
+        lock.unlock()
+        old?.stop()
+        probe.start()
+    }
+
+    private func discoverGateway() {
+        discoveryQueue.async { [weak self] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/sbin/route")
+            p.arguments = ["-n", "get", "default"]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = FileHandle.nullDevice
+            do { try p.run() } catch { return }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            for line in text.split(separator: "\n") {
+                let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                guard parts.count == 2, parts[0] == "gateway", !parts[1].isEmpty else { continue }
+                self?.setGateway(parts[1])
+                return
+            }
+        }
+    }
+
+    private func setGateway(_ host: String) {
+        lock.lock()
+        if gatewayProbe?.host == host {
+            lock.unlock()
+            return
+        }
+        let old = gatewayProbe
+        let probe = PingProbe(label: "gateway", host: host)
+        gatewayProbe = probe
+        lock.unlock()
+        old?.stop()
+        probe.start()
+    }
+
+    func stop() {
+        lock.lock()
+        let r = robotProbe
+        let g = gatewayProbe
+        robotProbe = nil
+        gatewayProbe = nil
+        lock.unlock()
+        r?.stop()
+        g?.stop()
+    }
+
+    func snapshot() -> [String: Any] {
+        lock.lock()
+        let robot = robotProbe
+        let gateway = gatewayProbe
+        lock.unlock()
+        var result: [String: Any] = [:]
+        if let robot { result["robot"] = robot.snapshot() }
+        if let gateway { result["gateway"] = gateway.snapshot() }
+        return result
+    }
+}
 
 /// 悬浮球专用输入：只在有效按键/摇杆/扳机时更新，避免原始报文噪声触发 SwiftUI 重绘。
 final class HUDInputModel: ObservableObject {
@@ -1188,6 +1461,7 @@ final class Engine: ObservableObject {
     private var timer: DispatchSourceTimer?
     private let gameBridge = GameBridge()
     private let riderLink = RiderLink()
+    private let networkProbe = NetworkProbe()
     private let riderStateLock = NSLock()
     private var riderHostName = "192.168.1.100"      // guarded by riderStateLock
     private var riderPortNumber: UInt16 = 6001       // guarded by riderStateLock
@@ -1249,6 +1523,13 @@ final class Engine: ObservableObject {
     private var moveEventCount = 0
     private var moveResyncCount = 0
     private var moveResyncMaxPx = 0.0
+    private var lastTickGapMs = 0.0
+    private var lastTickWorkMs = 0.0
+    private var systemAsleep = false
+    private var screenLocked = false
+    private var systemSleepStartedAt: TimeInterval = 0
+    private let systemEventLock = NSLock()
+    private var systemObserverTokens: [NSObjectProtocol] = []
     private var lastMoveAt = CACurrentMediaTime() - 1
     private var lastCursorProbeAt = CACurrentMediaTime() - 1
     private var cachedDisplayBounds: [CGRect] = []
@@ -1388,7 +1669,10 @@ final class Engine: ObservableObject {
         saveProfiles()
 
         NotificationCenter.default.addObserver(self, selector: #selector(toggle), name: .toggleControl, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(diagnosticMarkerNotification), name: .diagnosticMarker, object: nil)
         observeApplications()
+        observeSystemEvents()
+        networkProbe.start(host: riderHost.trimmingCharacters(in: .whitespacesAndNewlines))
         startHID()
         startTimer()
         setupHotKey()
@@ -1396,9 +1680,13 @@ final class Engine: ObservableObject {
 
     deinit {
         riderLink.stop()
+        networkProbe.stop()
         if let controlActivity { ProcessInfo.processInfo.endActivity(controlActivity) }
         NotificationCenter.default.removeObserver(self)
         if let appObserver { NSWorkspace.shared.notificationCenter.removeObserver(appObserver) }
+        for token in systemObserverTokens {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
     }
 
     /// 旧版 modeBindings2 / layerBindings / modeBindings 迁移成三个内置配置。
@@ -1491,6 +1779,26 @@ final class Engine: ObservableObject {
         lastActivity = Date()
     }
 
+    @objc private func diagnosticMarkerNotification() {
+        markDiagnostic(reason: "快捷键标记")
+    }
+
+    /// 用户感觉掉线时手动写标记，方便把主观时刻与各层日志对齐。
+    func markDiagnostic(reason: String = "用户标记") {
+        let t = riderLink.linkTelemetry
+        let s = state()
+        stateLock.lock()
+        let hidAge = lastHIDReportAt.map { max(0, (CACurrentMediaTime() - $0) * 1000) } ?? -1
+        stateLock.unlock()
+        DiagnosticsLog.shared.log(String(
+            format: "掉线标记 %@ | enabled=%@ riderMode=%@ connected=%@ linkReady=%@ linkStatus=%@ hidAge=%.1fms lastGap=%.1fms lastWork=%.1fms armed=%@ buttons=%d lx=%d ly=%d",
+            reason, enabled ? "true" : "false", (currentProfile.baseMode == .rider) ? "true" : "false",
+            connected ? "true" : "false", t.ready ? "true" : "false", t.status,
+            hidAge, lastTickGapMs, lastTickWorkMs, riderArmed ? "true" : "false",
+            s.buttons.count, s.lx, s.ly
+        ))
+    }
+
     func setProfile(_ id: String) {
         guard id != activeProfileID, let p = profiles.first(where: { $0.id == id }) else { return }
         if capturing != nil { cancelCapture() }
@@ -1535,6 +1843,7 @@ final class Engine: ObservableObject {
         riderStateLock.lock()
         riderHostName = trimmed
         riderStateLock.unlock()
+        networkProbe.updateRobot(host: trimmed)
     }
 
     func setRiderPort(_ value: Int) {
@@ -1568,8 +1877,9 @@ final class Engine: ObservableObject {
         let roll = riderRollTarget
         riderStateLock.unlock()
         let speedScale = slowHeld ? slowScale : (fastHeld ? fastScale : 1.0)
+        // 左摇杆同时负责前进/后退（Y）与左右转向（X）；右摇杆在机器人模式下不参与运动。
         let fwd = max(-1.0, min(1.0, -riderNorm(s.ly) * speedScale))
-        let turn = max(-1.0, min(1.0, riderNorm(s.rx) * speedScale))
+        let turn = max(-1.0, min(1.0, riderNorm(s.lx) * speedScale))
         let seq = nextPendingRiderSeq(at: now)
         riderLink.send(fwd: fwd, turn: turn, height: height, roll: roll, armed: armed, seq: seq)
     }
@@ -1583,7 +1893,7 @@ final class Engine: ObservableObject {
                 return
             }
             let cur = state()
-            let centered = abs(norm(cur.ly)) <= 0.1 && abs(norm(cur.rx)) <= 0.1
+            let centered = abs(norm(cur.ly)) <= 0.1 && abs(norm(cur.lx)) <= 0.1
             guard centered else {
                 action("请先回中摇杆")
                 return
@@ -1910,8 +2220,8 @@ final class Engine: ObservableObject {
                 id: "stickForward", title: "前进 / 后退", shortcut: "左摇杆",
                 trigger: "左摇杆", category: "stick", transport: "stream"), at: 0)
             entries.insert(RiderTelemetryAction(
-                id: "stickTurn", title: "左右转向", shortcut: "右摇杆",
-                trigger: "右摇杆", category: "stick", transport: "stream"), at: 1)
+                id: "stickTurn", title: "左右转向", shortcut: "左摇杆",
+                trigger: "左摇杆", category: "stick", transport: "stream"), at: 1)
         }
         tickMapLock.lock()
         tickProfileID = activeProfileID
@@ -1936,7 +2246,7 @@ final class Engine: ObservableObject {
 
     private func pushRiderTelemetryIfDue() {
         let now = CACurrentMediaTime()
-        guard now - riderLastTelemetryPush >= 0.5 else { return }
+        guard now - riderLastTelemetryPush >= 0.1 else { return }
         riderLastTelemetryPush = now
         let (profileID, profileName, mode, entries) = tickTelemetrySnapshot()
         let link = riderLink.linkTelemetry
@@ -1992,6 +2302,24 @@ final class Engine: ObservableObject {
             "slow_scale": slowScale, "fast_scale": fastScale,
             "effective_scale": effectiveScale
         ]
+        let live = state()
+        // 状态中心显示与实际操控使用同一套死区：右摇杆回中偏移不再显示成有效输入。
+        let leftDeadzone = mode == .rider ? min(deadzone, 0.06) : deadzone
+        func stick(_ value: Int, dz: Double) -> Double {
+            let x = max(-1.0, min(1.0, Double(value - 128) / 127.0))
+            if abs(x) <= dz { return 0 }
+            return (x < 0 ? -1 : 1) * (abs(x) - dz) / (1 - dz)
+        }
+        func trigger(_ value: Int) -> Double {
+            max(0.0, min(1.0, Double(value) / 255.0))
+        }
+        let input: [String: Any] = [
+            "lx": stick(live.lx, dz: leftDeadzone), "ly": stick(live.ly, dz: leftDeadzone),
+            "rx": stick(live.rx, dz: deadzone), "ry": stick(live.ry, dz: deadzone),
+            "lt": trigger(live.lt), "rt": trigger(live.rt),
+            "hat": live.hat,
+            "buttons": live.buttons.sorted()
+        ]
         var payload: [String: Any] = [
             "v": 1,
             "at": Date().timeIntervalSince1970,
@@ -2010,7 +2338,16 @@ final class Engine: ObservableObject {
             "modifiers": modifiers,
             "actions": actions,
             "pending_commands": pendingCount,
-            "send_interval_ms": 20
+            "input": input,
+            "input_loop": [
+                "last_gap_ms": lastTickGapMs,
+                "last_work_ms": lastTickWorkMs,
+                "max_gap_ms_recent": moveTickGapsMs.max() ?? 0,
+                "recent_ticks": moveTickGapsMs.count
+            ],
+            "system": systemTelemetry(),
+            "network": networkProbe.snapshot(),
+            "send_interval_ms": 100
         ]
         if let last {
             payload["last_command"] = [
@@ -2164,6 +2501,60 @@ final class Engine: ObservableObject {
            let target = profiles.first(where: { $0.appBundleIDs.contains(bundle) }),
            target.id != activeProfileID {
             setProfile(target.id)
+        }
+    }
+
+    /// 记录系统睡眠/屏幕锁定等会冻结输入循环的事件，用来区分“程序卡顿”和“系统挂起”。
+    private func observeSystemEvents() {
+        let center = NSWorkspace.shared.notificationCenter
+        func observe(_ name: NSNotification.Name, _ body: @escaping () -> Void) {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { _ in body() }
+            systemObserverTokens.append(token)
+        }
+        observe(NSWorkspace.willSleepNotification) { [weak self] in
+            guard let self else { return }
+            self.systemEventLock.lock()
+            self.systemAsleep = true
+            self.systemSleepStartedAt = CACurrentMediaTime()
+            self.systemEventLock.unlock()
+            DiagnosticsLog.shared.log("系统即将睡眠（输入循环将暂停）")
+        }
+        observe(NSWorkspace.didWakeNotification) { [weak self] in
+            guard let self else { return }
+            self.systemEventLock.lock()
+            self.systemAsleep = false
+            let slept = self.systemSleepStartedAt > 0 ? CACurrentMediaTime() - self.systemSleepStartedAt : 0
+            self.systemSleepStartedAt = 0
+            self.systemEventLock.unlock()
+            DiagnosticsLog.shared.log(String(format: "系统已唤醒（睡眠 %.1fs）", slept))
+        }
+        observe(NSWorkspace.screensDidSleepNotification) { [weak self] in
+            guard let self else { return }
+            self.systemEventLock.lock()
+            self.screenLocked = true
+            self.systemEventLock.unlock()
+            DiagnosticsLog.shared.log("屏幕锁定/休眠")
+        }
+        observe(NSWorkspace.screensDidWakeNotification) { [weak self] in
+            guard let self else { return }
+            self.systemEventLock.lock()
+            self.screenLocked = false
+            self.systemEventLock.unlock()
+            DiagnosticsLog.shared.log("屏幕唤醒")
+        }
+        observe(NSWorkspace.sessionDidResignActiveNotification) { [weak self] in
+            guard let self else { return }
+            self.systemEventLock.lock()
+            self.screenLocked = true
+            self.systemEventLock.unlock()
+            DiagnosticsLog.shared.log("用户会话切换/锁定")
+        }
+        observe(NSWorkspace.sessionDidBecomeActiveNotification) { [weak self] in
+            guard let self else { return }
+            self.systemEventLock.lock()
+            self.screenLocked = false
+            self.systemEventLock.unlock()
+            DiagnosticsLog.shared.log("用户会话恢复")
         }
     }
 
@@ -2473,13 +2864,15 @@ final class Engine: ObservableObject {
         let tickTime = CACurrentMediaTime()
         let tickGap = tickTime - lastTickObserved
         lastTickObserved = tickTime
+        lastTickGapMs = tickGap * 1000
         if tickGap > 0.03, tickTime - lastTickGapLog > 0.5 {
             lastTickGapLog = tickTime
-            DiagnosticsLog.shared.log(String(format: "输入循环断档 %.1fms", tickGap * 1000))
+            DiagnosticsLog.shared.log(String(format: "输入循环断档 %.1fms %@", tickGap * 1000, inputLoopContext()))
         }
         moveTickGapsMs.append(tickGap * 1000)
         defer {
             let work = (CACurrentMediaTime() - tickTime) * 1000
+            lastTickWorkMs = work
             moveTickWorkMaxMs = max(moveTickWorkMaxMs, work)
             finishMoveStats(at: tickTime + work / 1000)
         }
@@ -2710,6 +3103,37 @@ final class Engine: ObservableObject {
         if tickModeNow == .rider {
             driveRider(s)
         }
+    }
+
+    private func inputLoopContext() -> String {
+        systemEventLock.lock()
+        let asleep = systemAsleep
+        let locked = screenLocked
+        systemEventLock.unlock()
+        return "thermal=\(thermalStateName()) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0) asleep=\(asleep ? 1 : 0) screenLocked=\(locked ? 1 : 0)"
+    }
+
+    private func thermalStateName() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private func systemTelemetry() -> [String: Any] {
+        systemEventLock.lock()
+        let asleep = systemAsleep
+        let locked = screenLocked
+        systemEventLock.unlock()
+        return [
+            "asleep": asleep,
+            "screen_locked": locked,
+            "low_power": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "thermal_state": thermalStateName()
+        ]
     }
 
     private func moveMouse(_ s: PadState, horizontalOnly: Bool = false) {
@@ -3324,12 +3748,19 @@ final class Engine: ObservableObject {
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(name: .toggleControl, object: nil)
                 }
+            } else if id.id == 2 {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .diagnosticMarker, object: nil)
+                }
             }
             return noErr
         }, 1, &type, nil, nil)
         let id = EventHotKeyID(signature: OSType(0x47504354), id: 1)
         RegisterEventHotKey(UInt32(kVK_ANSI_G), UInt32(cmdKey | controlKey | optionKey),
                             id, GetApplicationEventTarget(), 0, nil)
+        let markID = EventHotKeyID(signature: OSType(0x47504354), id: 2)
+        RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(cmdKey | controlKey | optionKey),
+                            markID, GetApplicationEventTarget(), 0, nil)
     }
 
     func requestPermission() {
@@ -3362,6 +3793,7 @@ final class Engine: ObservableObject {
 
 extension Notification.Name {
     static let toggleControl = Notification.Name("toggleControl")
+    static let diagnosticMarker = Notification.Name("diagnosticMarker")
 }
 
 // MARK: - 界面
@@ -3790,7 +4222,7 @@ struct ControlPanelView: View {
 
     private var stickRows: [(String, String)] {
         if engine.mode == .rider {
-            return [("左摇杆", "前进 / 后退"), ("右摇杆", "左右转向")]
+            return [("左摇杆", "前进 / 后退 / 左右转向")]
         }
         return [("左摇杆", "移动鼠标"), ("右摇杆", "滚动")]
     }
@@ -3985,7 +4417,7 @@ struct ControlPanelView: View {
                     .foregroundStyle(Color.white.opacity(0.5))
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text("左摇杆 前进/后退 · 右摇杆 转向 · A 解锁 · B 急停 · Y 回中 · 十字键 升高/降低/左倾/右倾")
+                Text("左摇杆 前进/后退/转向 · RT 加速 · LT 减速 · A 解锁 · B 急停 · Y 回中 · 十字键 升高/降低/左倾/右倾")
                 Text("安全：松手、断连、暂停或切走配置后 0.3 秒内自动停止；首次实测请架空轮子、低速开始。")
             }
             .font(.system(size: 9, design: .monospaced))
@@ -5359,8 +5791,8 @@ struct KeymapOverlayView: View {
 
             HStack(spacing: 8) {
                 if engine.mode == .rider {
-                    shortcutHint("左摇杆", "前进 / 后退")
-                    shortcutHint("右摇杆", "左右转向")
+                    shortcutHint("左摇杆", "前进 / 后退 / 转向")
+                    shortcutHint("RT / LT", "加速 / 减速")
                 } else {
                     shortcutHint("左摇杆", "移动鼠标")
                     shortcutHint("右摇杆", "滚动")
@@ -5560,6 +5992,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine.resetBatteryEstimate()
     }
 
+    @objc private func markDiagnosticAction() {
+        engine.markDiagnostic(reason: "菜单标记")
+    }
+
     @objc private func quitAction() {
         NSApp.terminate(nil)
     }
@@ -5625,6 +6061,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let resetBattery = NSMenuItem(title: "充满时重置电量估算", action: #selector(resetBatteryEstimateAction), keyEquivalent: "")
         resetBattery.target = self
         menu.addItem(resetBattery)
+
+        let mark = NSMenuItem(title: "记录掉线标记（⌃⌥⌘M）", action: #selector(markDiagnosticAction), keyEquivalent: "")
+        mark.target = self
+        menu.addItem(mark)
 
         menu.addItem(.separator())
 

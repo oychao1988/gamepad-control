@@ -1540,6 +1540,8 @@ final class Engine: ObservableObject {
     @Published var autoSwitchProfiles = true
     @Published var activeProfileID = ActionProfile.builtInID(.mouse)
     @Published var profiles: [ActionProfile] = []
+    /// 参与切换的配置；鼠标内置配置始终必选，其余需用户勾选。
+    @Published var enabledProfileIDs: Set<String> = [ActionProfile.builtInID(.mouse)]
     @Published var lastExternalAppBundleID: String?
     @Published var lastAction = "—"
     var lastActivity = Date()
@@ -1699,6 +1701,15 @@ final class Engine: ObservableObject {
         profiles.first(where: { $0.id == activeProfileID }) ?? profiles.first ?? ActionProfile.builtIn(.mouse)
     }
 
+    /// 参与切换的配置：鼠标内置配置始终可用，其余按勾选状态过滤。
+    var enabledProfiles: [ActionProfile] {
+        profiles.filter { isProfileEnabled($0.id) }
+    }
+
+    func isProfileEnabled(_ id: String) -> Bool {
+        id == ActionProfile.builtInID(.mouse) || enabledProfileIDs.contains(id)
+    }
+
     init() {
         controlActivity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .latencyCritical],
@@ -1781,12 +1792,23 @@ final class Engine: ObservableObject {
                 activeProfileID = ActionProfile.builtInID(m)
             }
         }
+        // 旧版本升级后默认只保留鼠标；用户勾选过的配置从 UserDefaults 恢复。
+        if let data = d.string(forKey: "enabledProfileIDs")?.data(using: .utf8),
+           let stored = try? JSONDecoder().decode([String].self, from: data) {
+            enabledProfileIDs = Set(stored)
+        } else {
+            enabledProfileIDs = []
+        }
+        enabledProfileIDs.insert(ActionProfile.builtInID(.mouse))
+        enabledProfileIDs = enabledProfileIDs.filter { id in
+            profiles.contains(where: { $0.id == id })
+        }
         if let saved = d.string(forKey: "activeProfileID"),
            profiles.contains(where: { $0.id == saved }) {
             activeProfileID = saved
         }
-        if !profiles.contains(where: { $0.id == activeProfileID }) {
-            activeProfileID = profiles.first?.id ?? ActionProfile.builtInID(.mouse)
+        if !profiles.contains(where: { $0.id == activeProfileID }) || !isProfileEnabled(activeProfileID) {
+            activeProfileID = ActionProfile.builtInID(.mouse)
         }
         if !d.bool(forKey: "riderFollowComboMigration") {
             for i in profiles.indices {
@@ -1960,7 +1982,8 @@ final class Engine: ObservableObject {
     }
 
     func setProfile(_ id: String) {
-        guard id != activeProfileID, let p = profiles.first(where: { $0.id == id }) else { return }
+        guard id != activeProfileID, isProfileEnabled(id),
+              let p = profiles.first(where: { $0.id == id }) else { return }
         if capturing != nil { cancelCapture() }
         activeProfileID = id
         UserDefaults.standard.set(id, forKey: "activeProfileID")
@@ -1969,10 +1992,27 @@ final class Engine: ObservableObject {
         lastActivity = Date()
     }
 
+    /// 勾选/取消某个配置是否参与切换。鼠标内置配置始终必选，不能取消。
+    func setProfileEnabled(_ id: String, _ on: Bool) {
+        let mouseID = ActionProfile.builtInID(.mouse)
+        guard id != mouseID, profiles.contains(where: { $0.id == id }) else { return }
+        if on {
+            enabledProfileIDs.insert(id)
+        } else {
+            enabledProfileIDs.remove(id)
+            if activeProfileID == id {
+                setProfile(mouseID)
+            }
+        }
+        saveProfiles()
+        lastActivity = Date()
+    }
+
     func cycleProfile() {
-        guard !profiles.isEmpty else { return }
-        let idx = profiles.firstIndex(where: { $0.id == activeProfileID }) ?? 0
-        setProfile(profiles[(idx + 1) % profiles.count].id)
+        let list = enabledProfiles
+        guard !list.isEmpty else { return }
+        let idx = list.firstIndex(where: { $0.id == activeProfileID }) ?? -1
+        setProfile(list[(idx + 1) % list.count].id)
     }
 
     /// 从菜单/控制面板收回网页直通时的手柄控制。
@@ -2271,6 +2311,7 @@ final class Engine: ObservableObject {
         p.name = trimmed.isEmpty ? "配置 \(profiles.count + 1)" : trimmed
         p.isBuiltIn = false
         profiles.append(p)
+        enabledProfileIDs.insert(p.id)
         rebuildActionMaps()
         saveProfiles()
         return p.id
@@ -2306,6 +2347,7 @@ final class Engine: ObservableObject {
         copy.customActions = newCustom
         copy.bindings = newBindings
         profiles.append(copy)
+        enabledProfileIDs.insert(copy.id)
         rebuildActionMaps()
         saveProfiles()
     }
@@ -2314,7 +2356,8 @@ final class Engine: ObservableObject {
         guard let p = profiles.first(where: { $0.id == id }), !p.isBuiltIn, profiles.count > 1 else { return }
         if capturing != nil { cancelCapture() }
         profiles.removeAll { $0.id == id }
-        if activeProfileID == id { activeProfileID = profiles.first?.id ?? ActionProfile.builtInID(.mouse) }
+        enabledProfileIDs.remove(id)
+        if activeProfileID == id { activeProfileID = ActionProfile.builtInID(.mouse) }
         rebuildActionMaps()
         saveProfiles()
         lastActivity = Date()
@@ -2594,6 +2637,10 @@ final class Engine: ObservableObject {
         if let data = try? JSONEncoder().encode(profiles), let str = String(data: data, encoding: .utf8) {
             UserDefaults.standard.set(str, forKey: "profiles")
         }
+        if let data = try? JSONEncoder().encode(enabledProfileIDs.sorted()),
+           let str = String(data: data, encoding: .utf8) {
+            UserDefaults.standard.set(str, forKey: "enabledProfileIDs")
+        }
         UserDefaults.standard.set(activeProfileID, forKey: "activeProfileID")
         UserDefaults.standard.set(autoSwitchProfiles, forKey: "autoSwitchProfiles")
     }
@@ -2717,13 +2764,13 @@ final class Engine: ObservableObject {
                 self.lastExternalAppBundleID = bundle
             }
             guard self.autoSwitchProfiles, let bundle else { return }
-            if let target = self.profiles.first(where: { $0.appBundleIDs.contains(bundle) }),
+            if let target = self.profiles.first(where: { self.isProfileEnabled($0.id) && $0.appBundleIDs.contains(bundle) }),
                target.id != self.activeProfileID {
                 self.setProfile(target.id)
             }
         }
         if autoSwitchProfiles, let bundle = lastExternalAppBundleID,
-           let target = profiles.first(where: { $0.appBundleIDs.contains(bundle) }),
+           let target = profiles.first(where: { isProfileEnabled($0.id) && $0.appBundleIDs.contains(bundle) }),
            target.id != activeProfileID {
             setProfile(target.id)
         }
@@ -4082,6 +4129,35 @@ private struct PressToggle: View {
     }
 }
 
+private struct PressCheck: View {
+    let title: String
+    let isOn: Bool
+    let action: () -> Void
+    @State private var pressed = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: isOn ? "checkmark.square.fill" : "square")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isOn ? Color(red: 0.36, green: 0.92, blue: 0.78) : Color.white.opacity(0.35))
+            Text(title)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(isOn ? 0.78 : 0.45))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        .opacity(pressed ? 0.75 : 1)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    if !pressed { pressed = true; action() }
+                }
+                .onEnded { _ in pressed = false }
+        )
+    }
+}
+
 private enum CustomActionType: Int, CaseIterable {
     case key, text, app, url, shortcut, shell
 
@@ -4519,7 +4595,7 @@ struct ControlPanelView: View {
             batteryEstimateRow
             HStack(spacing: 8) {
                 Picker("", selection: Binding(get: { engine.activeProfileID }, set: { engine.setProfile($0) })) {
-                    ForEach(engine.profiles) { p in
+                    ForEach(engine.enabledProfiles) { p in
                         Text(p.name).tag(p.id)
                     }
                 }
@@ -4546,7 +4622,38 @@ struct ControlPanelView: View {
                     }
                 }
             }
-            Text("长按 Home 0.7 秒切换配置 / 直通中收回控制 · 再长按交还网页 · 暂停时长按 1.2 秒恢复")
+            VStack(alignment: .leading, spacing: 5) {
+                Text("可切换模式（勾选后参与切换，鼠标必选）")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.3))
+                ForEach(engine.profiles) { p in
+                    if p.id == ActionProfile.builtInID(.mouse) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.square.fill")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Color(red: 0.36, green: 0.92, blue: 0.78))
+                            Text(p.name)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Color.white.opacity(0.78))
+                            Spacer(minLength: 0)
+                            Text("必选")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(Color.white.opacity(0.3))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.045)))
+                    } else {
+                        PressCheck(title: p.name, isOn: engine.isProfileEnabled(p.id)) {
+                            engine.setProfileEnabled(p.id, !engine.isProfileEnabled(p.id))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.045)))
+                    }
+                }
+            }
+            Text("长按 Home 0.7 秒在已勾选模式间切换配置 / 直通中收回控制 · 再长按交还网页 · 暂停时长按 1.2 秒恢复")
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(Color.white.opacity(0.3))
         }
@@ -6230,6 +6337,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let id = sender.representedObject as? String { engine.setProfile(id) }
     }
 
+    @objc private func toggleProfileEnabledAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        engine.setProfileEnabled(id, !engine.isProfileEnabled(id))
+    }
+
     @objc private func toggleAutoSwitchAction() {
         engine.setAutoSwitch(!engine.autoSwitchProfiles)
     }
@@ -6259,7 +6371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let profileItem = NSMenuItem(title: "配置", action: nil, keyEquivalent: "")
         let profileMenu = NSMenu()
-        for p in engine.profiles {
+        for p in engine.enabledProfiles {
             let mi = NSMenuItem(title: p.name, action: #selector(selectProfileAction(_:)), keyEquivalent: "")
             mi.target = self
             mi.representedObject = p.id
@@ -6268,6 +6380,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         profileItem.submenu = profileMenu
         menu.addItem(profileItem)
+
+        let modeItem = NSMenuItem(title: "可切换模式", action: nil, keyEquivalent: "")
+        let modeMenu = NSMenu()
+        for p in engine.profiles {
+            let mi = NSMenuItem(title: p.name, action: #selector(toggleProfileEnabledAction(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = p.id
+            mi.state = engine.isProfileEnabled(p.id) ? .on : .off
+            if p.id == ActionProfile.builtInID(.mouse) {
+                mi.title = "\(p.name)（必选）"
+                mi.isEnabled = false
+            }
+            modeMenu.addItem(mi)
+        }
+        modeItem.submenu = modeMenu
+        menu.addItem(modeItem)
 
         let autoSwitch = NSMenuItem(title: "按应用自动切换配置", action: #selector(toggleAutoSwitchAction), keyEquivalent: "")
         autoSwitch.target = self

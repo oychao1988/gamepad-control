@@ -209,13 +209,13 @@ enum LayerAction: String, CaseIterable, Codable {
         case .spaceLeft: return PadTrigger(mods: [15], button: 104)
         case .spaceRight: return PadTrigger(mods: [15], button: 102)
         case .appWindows: return PadTrigger(mods: [15], button: 103)
-        case .keymap: return PadTrigger(mods: [15], button: 1)   // M2 + A
+        case .keymap: return PadTrigger(mods: [15], button: 2)   // M2 + B
         }
     }
 }
 
 enum RiderCommand: String {
-    case arm, stop, neutral, heightUp, heightDown, rollLeft, rollRight
+    case arm, stop, neutral, heightUp, heightDown, rollLeft, rollRight, follow, resume
 }
 
 enum ActionKind {
@@ -245,9 +245,10 @@ enum ModeActions {
     static let dirDown = 103
     static let dirLeft = 104
 
-    private static func a(_ id: String, _ title: String, _ shortcut: String, _ kind: ActionKind, _ button: Int) -> ModeAction {
+    private static func a(_ id: String, _ title: String, _ shortcut: String, _ kind: ActionKind, _ button: Int,
+                          mods: [Int] = []) -> ModeAction {
         ModeAction(id: id, title: title, shortcut: shortcut, kind: kind,
-                   defaultTrigger: PadTrigger(layer: 0, button: button))
+                   defaultTrigger: PadTrigger(mods: mods, button: button))
     }
 
     static func actions(for mode: PadMode) -> [ModeAction] {
@@ -315,6 +316,8 @@ enum ModeActions {
             return [
                 a("riderArm", "解锁（允许运动）", "A", .rider(.arm), 1),
                 a("riderStop", "紧急停止", "B", .rider(.stop), 2),
+                a("riderFollow", "人体跟随", "M2+X", .rider(.follow), 4, mods: [15]),
+                a("riderResume", "返回遥控", "M2+A", .rider(.resume), 1, mods: [15]),
                 a("riderNeutral", "回中（松开摇杆恢复）", "Y", .rider(.neutral), 5),
                 a("riderHeightUp", "升高", "十字↑", .rider(.heightUp), dirUp),
                 a("riderHeightDown", "降低", "十字↓", .rider(.heightDown), dirDown),
@@ -828,6 +831,92 @@ final class RiderLink {
         }
     }
 
+    /// 发送一次性命令；服务器处理后会关闭当前连接，让跟随应用接管机器人。
+    func sendCommand(_ command: String) {
+        stateLock.lock()
+        let canSend = readyFlag
+        stateLock.unlock()
+        guard canSend else { return }
+        queue.async { [weak self] in
+            guard let self, self.connection != nil else { return }
+            let payload = "{\"v\":1,\"command\":\"\(command)\"}\n"
+            self.write(payload)
+        }
+    }
+
+    /// 跟随运行时主控制链路已断开，用一次性连接发送 resume 控制命令。
+    func sendOneShotCommand(host: String, port: Int, command: String, timeout: TimeInterval = 2.5,
+                            completion: @escaping (Bool) -> Void) {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard port > 0, port <= 65535, !trimmed.isEmpty,
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        let conn = NWConnection(host: NWEndpoint.Host(trimmed), port: nwPort, using: parameters)
+        let connectionQueue = DispatchQueue(label: "local.oychao.gamepad.rider.oneshot.\(UUID().uuidString)",
+                                            qos: .userInteractive)
+        var finished = false
+        var buffer = Data()
+
+        let finish: (Bool) -> Void = { ok in
+            guard !finished else { return }
+            finished = true
+            conn.cancel()
+            DispatchQueue.main.async { completion(ok) }
+        }
+        let consume: (Data) -> Bool? = { data in
+            buffer.append(data)
+            while let newline = buffer.firstIndex(of: 0x0A) {
+                let line = buffer.subdata(in: buffer.startIndex..<newline)
+                buffer.removeSubrange(buffer.startIndex...newline)
+                if !line.isEmpty,
+                   let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                   let ok = object["ok"] as? Bool {
+                    return ok
+                }
+            }
+            if buffer.count > 65536 { buffer.removeAll(keepingCapacity: true) }
+            return nil
+        }
+        var readNext: (() -> Void)!
+        readNext = {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, error in
+                if let data, let result = consume(data) {
+                    finish(result)
+                    return
+                }
+                if error != nil || isComplete {
+                    finish(false)
+                    return
+                }
+                readNext()
+            }
+        }
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                let payload = "{\"v\":1,\"command\":\"\(command)\"}\n"
+                conn.send(content: Data(payload.utf8), completion: .contentProcessed { error in
+                    if error != nil {
+                        finish(false)
+                    } else {
+                        readNext()
+                    }
+                })
+            case .waiting, .failed:
+                finish(false)
+            default:
+                break
+            }
+        }
+        connectionQueue.asyncAfter(deadline: .now() + timeout) { finish(false) }
+        conn.start(queue: connectionQueue)
+    }
+
     private func sendOnQueue(fwd: Double, turn: Double, height: Double, roll: Double, armed: Bool, seq: Int?) {
         guard connection != nil else { return }
         let now = CACurrentMediaTime()
@@ -925,9 +1014,7 @@ final class RiderLink {
             case .ready:
                 self.lastServerActivityAt = CACurrentMediaTime()
                 self.sessionStartedAt = CACurrentMediaTime()
-                self.logLinkThrottled("已连接 \(host):\(port)（第 \(self.reconnectCount + 1) 次尝试）", force: true)
-                self.notifyReady(true)
-                self.notifyStatus("已连接 \(host):\(port)")
+                self.logLinkThrottled("TCP 已连接 \(host):\(port)，等待握手（第 \(self.reconnectCount + 1) 次尝试）", force: true)
                 self.receive(conn)
             case .waiting(let error):
                 self.notifyReady(false)
@@ -992,6 +1079,10 @@ final class RiderLink {
         guard !line.isEmpty,
               let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
         let now = CACurrentMediaTime()
+        if object["service"] as? String == "rider-pi-gamepad" {
+            notifyReady(true)
+            notifyStatus("已连接 \(targetHost):\(targetPort)")
+        }
         if let ack = (object["ack"] as? NSNumber)?.intValue {
             handleAck(seq: ack, at: now)
         }
@@ -1470,6 +1561,8 @@ final class Engine: ObservableObject {
     private var riderRollTarget = 0.0                // guarded by riderStateLock
     private var riderLastSendTime = CACurrentMediaTime() - 1   // guarded by riderStateLock
     private var riderForceSend = false               // guarded by riderStateLock
+    private var riderFollowActive = false            // guarded by riderStateLock
+    private var riderFollowResumePending = false     // guarded by riderStateLock
     private let riderTelemetryLock = NSLock()
     private var riderNextSeq = 1
     private var riderPendingCommands: [Int: RiderPendingCommand] = [:]  // guarded by riderTelemetryLock
@@ -1614,7 +1707,14 @@ final class Engine: ObservableObject {
         riderLink.onReady = { [weak self] ready in
             guard let self else { return }
             if self.riderLinkReady != ready { self.riderLinkReady = ready }
-            if !ready { self.resetRiderState(stopLink: false) }
+            if ready {
+                self.riderStateLock.lock()
+                self.riderFollowActive = false
+                self.riderFollowResumePending = false
+                self.riderStateLock.unlock()
+            } else {
+                self.resetRiderState(stopLink: false)
+            }
         }
         riderLink.onStatus = { [weak self] text in
             guard let self else { return }
@@ -1660,6 +1760,12 @@ final class Engine: ObservableObject {
         }
         if !profiles.contains(where: { $0.id == activeProfileID }) {
             activeProfileID = profiles.first?.id ?? ActionProfile.builtInID(.mouse)
+        }
+        if !d.bool(forKey: "riderFollowComboMigration") {
+            for i in profiles.indices {
+                Engine.migrateRiderComboBindings(&profiles[i])
+            }
+            d.set(true, forKey: "riderFollowComboMigration")
         }
         for i in profiles.indices {
             Engine.fillMissingBindings(&profiles[i])
@@ -1755,6 +1861,18 @@ final class Engine: ObservableObject {
             result[m] = dict
         }
         return result
+    }
+
+    /// 旧版 Rider 把人体跟随绑在 X、按键映射绑在 M2+A；升级为 M2+X / M2+A 后，
+    /// 把旧默认值迁移到新键位，给「返回遥控」腾出 M2+A。
+    private static func migrateRiderComboBindings(_ p: inout ActionProfile) {
+        guard p.baseMode == .rider else { return }
+        if let b = p.bindings["riderFollow"], b.mods.isEmpty, b.button == 4 {
+            p.bindings["riderFollow"] = StoredTrigger(mods: [15], button: 4)
+        }
+        if let b = p.bindings["sys.keymap"], b.mods == [15], b.button == 1 {
+            p.bindings["sys.keymap"] = StoredTrigger(mods: [15], button: 2)
+        }
     }
 
     /// 版本升级新增的动作补进已有配置；若默认键位已被占用则保持未绑定，避免覆盖用户设置。
@@ -1929,8 +2047,52 @@ final class Engine: ObservableObject {
             adjustRiderRoll(-5)
         case .rollRight:
             adjustRiderRoll(5)
+        case .follow:
+            guard riderLink.isReady else {
+                action("机器人未连接")
+                return
+            }
+            riderStateLock.lock()
+            riderArmedFlag = false
+            riderHeightTarget = 85.0
+            riderRollTarget = 0.0
+            riderForceSend = true
+            riderFollowActive = true
+            riderFollowResumePending = false
+            riderStateLock.unlock()
+            riderLink.sendCommand("follow")
+            publishRiderState()
+            action("启动人体跟随")
+        case .resume:
+            riderStateLock.lock()
+            let followActive = riderFollowActive
+            let host = riderHostName
+            let port = Int(riderPortNumber)
+            let alreadyPending = riderFollowResumePending
+            if followActive && !alreadyPending {
+                riderFollowResumePending = true
+            }
+            riderStateLock.unlock()
+            guard followActive else {
+                action("当前已是遥控模式")
+                return
+            }
+            guard !alreadyPending else {
+                action("正在退出人体跟随…")
+                return
+            }
+            action("正在退出人体跟随…")
+            riderLink.sendOneShotCommand(host: host, port: port, command: "resume") { [weak self] ok in
+                guard let self else { return }
+                self.riderStateLock.lock()
+                self.riderFollowResumePending = false
+                self.riderStateLock.unlock()
+                self.action(ok ? "已请求退出跟随，恢复遥控中…" : "退出跟随失败，请重试")
+            }
         }
-        recordRiderCommand(act, startedAt: startedAt)
+        if cmd != .follow && cmd != .resume {
+            recordRiderCommand(act, startedAt: startedAt)
+        }
     }
 
     private func recordRiderCommand(_ act: ModeAction, startedAt: TimeInterval) {

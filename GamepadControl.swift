@@ -215,7 +215,7 @@ enum LayerAction: String, CaseIterable, Codable {
 }
 
 enum RiderCommand: String {
-    case arm, stop, neutral, heightUp, heightDown, rollLeft, rollRight, follow, resume
+    case arm, stop, neutral, heightUp, heightDown, rollLeft, rollRight, follow, resume, stand
 }
 
 enum ActionKind {
@@ -318,6 +318,7 @@ enum ModeActions {
                 a("riderStop", "紧急停止", "B", .rider(.stop), 2),
                 a("riderFollow", "人体跟随", "M2+X", .rider(.follow), 4, mods: [15]),
                 a("riderResume", "返回遥控", "M2+A", .rider(.resume), 1, mods: [15]),
+                a("riderStand", "起身（站起）", "M2+Y", .rider(.stand), 5, mods: [15]),
                 a("riderNeutral", "回中（松开摇杆恢复）", "Y", .rider(.neutral), 5),
                 a("riderHeightUp", "升高", "十字↑", .rider(.heightUp), dirUp),
                 a("riderHeightDown", "降低", "十字↓", .rider(.heightDown), dirDown),
@@ -341,7 +342,17 @@ enum AllActions {
     } + [voice]
 
     static func actions(for mode: PadMode) -> [ModeAction] {
-        ModeActions.actions(for: mode) + systemActions
+        var sys = systemActions
+        if mode == .rider {
+            // Rider 模式把 M2+Y 留给「起身」，桌面端的「刷新页面」默认在此模式不绑定。
+            sys = sys.map { action in
+                guard action.id == "sys.reload" else { return action }
+                var copy = action
+                copy.defaultTrigger = PadTrigger(mods: [], button: 0)
+                return copy
+            }
+        }
+        return ModeActions.actions(for: mode) + sys
     }
 }
 
@@ -767,6 +778,8 @@ final class RiderLink {
     var onReady: ((Bool) -> Void)?
     /// ack 到达时回调（切到主线程），时间戳为收到 ack 时的单调时钟。
     var onAck: ((Int, TimeInterval) -> Void)?
+    /// 起身命令回执（切到主线程）：成功与否和错误信息。
+    var onStandResult: ((Bool, String?) -> Void)?
 
     var isReady: Bool {
         stateLock.lock()
@@ -1088,6 +1101,12 @@ final class RiderLink {
         }
         if let pong = (object["pong"] as? NSNumber)?.intValue {
             handlePong(id: pong, at: now)
+        }
+        if let stood = object["stood"] as? Bool {
+            let message = object["error"] as? String
+            if let onStandResult {
+                DispatchQueue.main.async { onStandResult(stood, message) }
+            }
         }
     }
 
@@ -1723,6 +1742,14 @@ final class Engine: ObservableObject {
         riderLink.onAck = { [weak self] seq, receivedAt in
             self?.handleRiderAck(seq: seq, at: receivedAt)
         }
+        riderLink.onStandResult = { [weak self] ok, error in
+            guard let self else { return }
+            if ok {
+                self.action("机器人已起身，按 A 解锁")
+            } else {
+                self.action(error.map { "起身失败：\($0)" } ?? "起身失败")
+            }
+        }
 
         if d.bool(forKey: Self.batteryCalibratedKey) {
             batteryEstimateCalibrated = true
@@ -1766,6 +1793,12 @@ final class Engine: ObservableObject {
                 Engine.migrateRiderComboBindings(&profiles[i])
             }
             d.set(true, forKey: "riderFollowComboMigration")
+        }
+        if !d.bool(forKey: "riderStandComboMigration") {
+            for i in profiles.indices {
+                Engine.migrateRiderStandBinding(&profiles[i])
+            }
+            d.set(true, forKey: "riderStandComboMigration")
         }
         for i in profiles.indices {
             Engine.fillMissingBindings(&profiles[i])
@@ -1872,6 +1905,15 @@ final class Engine: ObservableObject {
         }
         if let b = p.bindings["sys.keymap"], b.mods == [15], b.button == 1 {
             p.bindings["sys.keymap"] = StoredTrigger(mods: [15], button: 2)
+        }
+    }
+
+    /// 新增「起身（M2+Y）」：旧 Rider 配置里 M2+Y 仍是默认的「刷新页面」时让它让位，
+    /// 随后 fillMissingBindings 会把新动作绑到腾出来的 M2+Y；用户自定义过的绑定不动。
+    private static func migrateRiderStandBinding(_ p: inout ActionProfile) {
+        guard p.baseMode == .rider, p.bindings["riderStand"] == nil else { return }
+        if let reload = p.bindings["sys.reload"], reload.mods == [15], reload.button == 5 {
+            p.bindings["sys.reload"] = StoredTrigger(mods: [], button: 0)
         }
     }
 
@@ -2089,8 +2131,29 @@ final class Engine: ObservableObject {
                 self.riderStateLock.unlock()
                 self.action(ok ? "已请求退出跟随，恢复遥控中…" : "退出跟随失败，请重试")
             }
+        case .stand:
+            riderStateLock.lock()
+            let followActive = riderFollowActive
+            if !followActive {
+                riderArmedFlag = false
+                riderHeightTarget = 85.0
+                riderRollTarget = 0.0
+                riderForceSend = true
+            }
+            riderStateLock.unlock()
+            guard !followActive else {
+                action("人体跟随中，按 M2+A 返回遥控后再起身")
+                return
+            }
+            guard riderLink.isReady else {
+                action("机器人未连接")
+                return
+            }
+            publishRiderState()
+            riderLink.sendCommand("stand")
+            action("机器人起身中…")
         }
-        if cmd != .follow && cmd != .resume {
+        if cmd != .follow && cmd != .resume && cmd != .stand {
             recordRiderCommand(act, startedAt: startedAt)
         }
     }
@@ -4580,6 +4643,7 @@ struct ControlPanelView: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text("左摇杆 前进/后退/转向 · RT 加速 · LT 减速 · A 解锁 · B 急停 · Y 回中 · 十字键 升高/降低/左倾/右倾")
+                Text("M2 组合：X 人体跟随 · A 返回遥控 · Y 起身（站起，先自动停车回中，完成后按 A 解锁）")
                 Text("安全：松手、断连、暂停或切走配置后 0.3 秒内自动停止；首次实测请架空轮子、低速开始。")
             }
             .font(.system(size: 9, design: .monospaced))

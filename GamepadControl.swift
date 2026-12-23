@@ -215,7 +215,7 @@ enum LayerAction: String, CaseIterable, Codable {
 }
 
 enum RiderCommand: String {
-    case arm, stop, neutral, heightUp, heightDown, rollLeft, rollRight, follow, resume, stand
+    case arm, stop, neutral, heightUp, heightDown, rollLeft, rollRight, follow, resume, stand, doubao
 }
 
 enum ActionKind {
@@ -317,6 +317,7 @@ enum ModeActions {
                 a("riderArm", "解锁（允许运动）", "A", .rider(.arm), 1),
                 a("riderStop", "紧急停止", "B", .rider(.stop), 2),
                 a("riderFollow", "人体跟随", "M2+X", .rider(.follow), 4, mods: [15]),
+                a("riderDoubao", "进入豆包语音", "M2+B", .rider(.doubao), 3, mods: [15]),
                 a("riderResume", "返回遥控", "M2+A", .rider(.resume), 1, mods: [15]),
                 a("riderStand", "起身（站起）", "M2+Y", .rider(.stand), 5, mods: [15]),
                 a("riderNeutral", "回中（松开摇杆恢复）", "Y", .rider(.neutral), 5),
@@ -344,9 +345,10 @@ enum AllActions {
     static func actions(for mode: PadMode) -> [ModeAction] {
         var sys = systemActions
         if mode == .rider {
-            // Rider 模式把 M2+Y 留给「起身」，桌面端的「刷新页面」默认在此模式不绑定。
+            // Rider 模式把 M2+Y 留给「起身」、M2+B 留给「进入豆包语音」，
+            // 桌面端的「刷新页面」「显示按键映射」默认在此模式不绑定。
             sys = sys.map { action in
-                guard action.id == "sys.reload" else { return action }
+                guard action.id == "sys.reload" || action.id == "sys.keymap" else { return action }
                 var copy = action
                 copy.defaultTrigger = PadTrigger(mods: [], button: 0)
                 return copy
@@ -1822,6 +1824,12 @@ final class Engine: ObservableObject {
             }
             d.set(true, forKey: "riderStandComboMigration")
         }
+        if !d.bool(forKey: "riderDoubaoComboMigration") {
+            for i in profiles.indices {
+                Engine.migrateRiderDoubaoBinding(&profiles[i])
+            }
+            d.set(true, forKey: "riderDoubaoComboMigration")
+        }
         for i in profiles.indices {
             Engine.fillMissingBindings(&profiles[i])
         }
@@ -1936,6 +1944,16 @@ final class Engine: ObservableObject {
         guard p.baseMode == .rider, p.bindings["riderStand"] == nil else { return }
         if let reload = p.bindings["sys.reload"], reload.mods == [15], reload.button == 5 {
             p.bindings["sys.reload"] = StoredTrigger(mods: [], button: 0)
+        }
+    }
+
+    /// 新增「进入豆包语音（M2+B）」：旧 Rider 配置里 M2+B 仍是默认的「显示按键映射」时
+    /// 让它让位，随后 fillMissingBindings 会把新动作绑到腾出来的 M2+B；
+    /// 用户自定义过的绑定不动。
+    private static func migrateRiderDoubaoBinding(_ p: inout ActionProfile) {
+        guard p.baseMode == .rider, p.bindings["riderDoubao"] == nil else { return }
+        if let keymap = p.bindings["sys.keymap"], keymap.mods == [15], keymap.button == 2 {
+            p.bindings["sys.keymap"] = StoredTrigger(mods: [], button: 0)
         }
     }
 
@@ -2171,6 +2189,27 @@ final class Engine: ObservableObject {
                 self.riderStateLock.unlock()
                 self.action(ok ? "已请求退出跟随，恢复遥控中…" : "退出跟随失败，请重试")
             }
+        case .doubao:
+            guard riderLink.isReady else {
+                action("机器人未连接")
+                return
+            }
+            riderStateLock.lock()
+            let followActive = riderFollowActive
+            if !followActive {
+                riderArmedFlag = false
+                riderHeightTarget = 85.0
+                riderRollTarget = 0.0
+                riderForceSend = true
+            }
+            riderStateLock.unlock()
+            guard !followActive else {
+                action("人体跟随中，按 M2+A 返回遥控后再进语音")
+                return
+            }
+            publishRiderState()
+            riderLink.sendCommand("doubao")
+            action("正在进入豆包语音…")
         case .stand:
             riderStateLock.lock()
             let followActive = riderFollowActive
@@ -2193,7 +2232,7 @@ final class Engine: ObservableObject {
             riderLink.sendCommand("stand")
             action("机器人起身中…")
         }
-        if cmd != .follow && cmd != .resume && cmd != .stand {
+        if cmd != .follow && cmd != .resume && cmd != .stand && cmd != .doubao {
             recordRiderCommand(act, startedAt: startedAt)
         }
     }

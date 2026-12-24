@@ -18,12 +18,18 @@ APP="手柄鼠标控制.app"
 NAME="GamepadMouseControl-$VERSION-universal"
 DMG="$NAME.dmg"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/gamepad-control-package.XXXXXX")"
-cleanup() { rm -rf "$STAGE"; }
+MOUNT=""
+cleanup() {
+  if [ -n "$MOUNT" ]; then hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1 || true; fi
+  rm -rf "$STAGE"
+}
 trap cleanup EXIT
 
-VERSION="$VERSION" ./build.sh
+# 直接在临时隔离目录构建、签名并严格校验，整个流程不经过同步目录里的 .app。
+# 这样 iCloud/FileProvider 反复附加 FinderInfo 也不会破坏签名。
+VERSION="$VERSION" OUTPUT_APP="$STAGE/$APP" ./build.sh
+codesign --verify --deep --strict --verbose=2 "$STAGE/$APP"
 
-cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 
 cat > "$STAGE/使用说明.txt" <<TXT
@@ -41,4 +47,18 @@ TXT
 
 rm -f "$DMG"
 hdiutil create -volname "手柄鼠标控制 $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+hdiutil verify "$DMG" >/dev/null
+
+# 挂载最终 DMG 并校验其中的 App，确认交付文件本身没问题。
+MOUNT="$STAGE/mount"
+mkdir -p "$MOUNT"
+hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG" >/dev/null
+codesign --verify --deep --strict --verbose=2 "$MOUNT/$APP"
+
+# 必须显式检查 detach 退出状态；若失败则 -force 重试，否则 mount-point 目录会泄露。
+if ! hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1; then
+  hdiutil detach "$MOUNT" -quiet -force >/dev/null 2>&1 || true
+fi
+MOUNT=""
+
 echo "packaged → $(pwd)/$DMG"

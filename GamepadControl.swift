@@ -1669,6 +1669,15 @@ final class Engine: ObservableObject {
     private var rightHeld = false
     private var centerHeld = false
     private var mouseDownAt = Date.distantPast
+    /// 每个合成按键按下时锁定的位置。松开时若期间没有新的指针输入，
+    /// 必须沿用这个事务坐标，避免系统光标仍在追赶造成按下/松开错位。
+    private struct MousePress {
+        var point: CGPoint
+        var at: CFTimeInterval
+    }
+    private var leftPress: MousePress?
+    private var rightPress: MousePress?
+    private var centerPress: MousePress?
     private var lastPostedAction = ""
     private var lastProfileSeen = ""
     @Published var capturing: CaptureTarget?
@@ -1698,10 +1707,18 @@ final class Engine: ObservableObject {
     private var paddleBothDownAt: Date?   // 两只背键都处于按下状态的起点（取后按下的那一只）
     private var r3PageDir = 0
     private var r3LastPage = Date.distantPast
+    private var r3BrowserNavDir = 0
     private var homeConsumed = false
 
     private let src = CGEventSource(stateID: .hidSystemState)
     private let actionLock = NSLock()
+
+    /// 本进程合成的指针事件带上的标记，用来把系统监听里的真实鼠标事件区分开。
+    private let syntheticPointerMarker: Int64 = 0x4750434D
+    /// 最近一次真实鼠标/触控板指针输入的时间；由 stateLock 保护。
+    private var lastPhysicalPointerAt = CACurrentMediaTime() - 1
+    private var physicalPointerMonitor: Any?
+    private var physicalPointerLocalMonitor: Any?
 
     private static let batteryCalibratedKey = "batteryEstimateCalibrated"
     private static let batterySecondsKey = "batteryEstimateSeconds"
@@ -1857,9 +1874,12 @@ final class Engine: ObservableObject {
         startHID()
         startTimer()
         setupHotKey()
+        startPhysicalPointerTracking()
     }
 
     deinit {
+        if let m = physicalPointerMonitor { NSEvent.removeMonitor(m) }
+        if let m = physicalPointerLocalMonitor { NSEvent.removeMonitor(m) }
         riderLink.stop()
         networkProbe.stop()
         if let controlActivity { ProcessInfo.processInfo.endActivity(controlActivity) }
@@ -2883,6 +2903,37 @@ final class Engine: ObservableObject {
 
     // MARK: 输入
 
+    /// 跟踪最近一次真实指针输入。摇杆事件由本进程合成，必须排除，
+    /// 否则会把合成移动误当成物理鼠标接管；反之物理鼠标刚移动过时，
+    /// 点击必须以系统光标为准，不能被仍在追赶的 virtualCursor 带偏。
+    private func startPhysicalPointerTracking() {
+        src?.userData = syntheticPointerMarker
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        physicalPointerMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.notePhysicalPointer(event)
+        }
+        physicalPointerLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.notePhysicalPointer(event)
+            return event
+        }
+    }
+
+    private func markSyntheticPointer(_ event: CGEvent?) -> CGEvent? {
+        event?.setIntegerValueField(.eventSourceUserData, value: syntheticPointerMarker)
+        return event
+    }
+
+    private func notePhysicalPointer(_ event: NSEvent) {
+        if let cg = event.cgEvent {
+            let marker = cg.getIntegerValueField(.eventSourceUserData)
+            let sourcePID = cg.getIntegerValueField(.eventSourceUnixProcessID)
+            if marker == syntheticPointerMarker || sourcePID == Int64(getpid()) { return }
+        }
+        stateLock.lock()
+        lastPhysicalPointerAt = CACurrentMediaTime()
+        stateLock.unlock()
+    }
+
     private func startHID() {
         // HID 回调放在独立线程的 RunLoop 上：主线程进入 AppKit 的模态跟踪
         // 循环（例如点击/拖动 Slider 时的 NSEventTrackingRunLoopMode）时，
@@ -3480,9 +3531,14 @@ final class Engine: ObservableObject {
         // M1+M2 同时按住时不再算作 M1/M2 的层键，避免触发 M1/M2 + 其他键的组合（复制、截图等）。
         let bothPaddles = s.buttons.contains(14) && s.buttons.contains(15)
         let layerKey = bothPaddles ? 0 : (s.buttons.contains(14) ? 14 : (s.buttons.contains(15) ? 15 : 0))
+        let browserHistoryLayer = tickModeNow == .browser && layerKey == 14
         if tickModeNow != .rider {
             if layerKey == 15 {
                 r3Stick(s)
+            } else if browserHistoryLayer {
+                // M1 层：左摇杆照常移动光标；浏览器配置下右摇杆控制历史前进/后退并屏蔽横向滚动
+                browserHistory(s)
+                moveMouse(s, horizontalOnly: true, horizontalScroll: false)
             } else if layerKey == 14 {
                 // M1 层：左摇杆照常移动光标，右摇杆横向滚动
                 moveMouse(s, horizontalOnly: true)
@@ -3490,6 +3546,9 @@ final class Engine: ObservableObject {
                 // 除 Rider 模式外保留光标移动（模式只换按键映射），右摇杆滚动
                 moveMouse(s)
             }
+        }
+        if !browserHistoryLayer {
+            r3BrowserNavDir = 0
         }
 
         // 捕获期间不触发普通按键，等绑定完成（或取消）后恢复
@@ -3606,7 +3665,7 @@ final class Engine: ObservableObject {
         ]
     }
 
-    private func moveMouse(_ s: PadState, horizontalOnly: Bool = false) {
+    private func moveMouse(_ s: PadState, horizontalOnly: Bool = false, horizontalScroll: Bool = true) {
         let now = CACurrentMediaTime()
         let dt = min(max(now - lastTick, 0.001), 0.05)
         lastTick = now
@@ -3664,6 +3723,7 @@ final class Engine: ObservableObject {
             p.y += CGFloat(dy)
             p = clampToActiveDisplays(p)
             virtualCursor = p
+            updateHeldPosition(p)
 
             let type: CGEventType
             let button: CGMouseButton
@@ -3672,8 +3732,8 @@ final class Engine: ObservableObject {
             else if centerHeld { type = .otherMouseDragged; button = .center }
             else { type = .mouseMoved; button = .left }
 
-            let e = CGEvent(mouseEventSource: src, mouseType: type,
-                            mouseCursorPosition: p, mouseButton: button)
+            let e = markSyntheticPointer(CGEvent(mouseEventSource: src, mouseType: type,
+                                                 mouseCursorPosition: p, mouseButton: button))
             e?.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx.rounded()))
             e?.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy.rounded()))
             if leftHeld || rightHeld || centerHeld {
@@ -3691,18 +3751,19 @@ final class Engine: ObservableObject {
                    : (mult < 1 ? "精准移动" : (mult > 1 ? "快速移动" : "移动")))
         } else if leftHeld || rightHeld || centerHeld {
             // 按住不动时仍保持拖动事件流（有些应用需要）
-            let p = CGEvent(source: nil)?.location ?? .zero
+            let p = clickPosition()
             virtualCursor = p
+            updateHeldPosition(p)
             let type: CGEventType = leftHeld ? .leftMouseDragged : (rightHeld ? .rightMouseDragged : .otherMouseDragged)
             let button: CGMouseButton = leftHeld ? .left : (rightHeld ? .right : .center)
-            let e = CGEvent(mouseEventSource: src, mouseType: type,
-                            mouseCursorPosition: p, mouseButton: button)
+            let e = markSyntheticPointer(CGEvent(mouseEventSource: src, mouseType: type,
+                                                 mouseCursorPosition: p, mouseButton: button))
             e?.post(tap: .cghidEventTap)
             action("拖动")
         }
 
         // 滚动：右摇杆，向上 = 内容向上滚
-        let sy = horizontalOnly ? 0.0 : norm(256 - s.ry), sx = norm(s.rx)
+        let sy = horizontalOnly ? 0.0 : norm(256 - s.ry), sx = horizontalScroll ? norm(s.rx) : 0.0
         if sy != 0 || sx != 0 {
             let e = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2,
                             wheel1: Int32(sy * scrollSpeed),
@@ -3739,6 +3800,20 @@ final class Engine: ObservableObject {
             }
         }
         return best
+    }
+
+    /// 浏览器配置：M1 + 右摇杆左右 = 后退 / 前进。同一方向按住只触发一次，
+    /// 反向时立即触发相反动作，回中后重置，避免按住时连跳多个历史页面。
+    private func browserHistory(_ s: PadState) {
+        let x = norm(s.rx)
+        let navDir = x < -0.5 ? -1 : (x > 0.5 ? 1 : 0)
+        if navDir == 0 {
+            r3BrowserNavDir = 0
+        } else if navDir != r3BrowserNavDir {
+            r3BrowserNavDir = navDir
+            key(navDir > 0 ? 30 : 33, flags: .maskCommand)
+            action(navDir > 0 ? "前进" : "后退")
+        }
     }
 
     private func r3Stick(_ s: PadState) {
@@ -3818,6 +3893,23 @@ final class Engine: ObservableObject {
 
     // MARK: 事件
 
+    /// 合成按键事件应使用的坐标。
+    /// 摇杆刚移动过时，系统光标可能还落后 virtualCursor 一两帧（WindowServer 按刷新更新），
+    /// 这时必须用用户看到的虚拟位置，否则点击会落在光标后面而点空。
+    /// 停下来后系统光标已经追上，改用真实位置，也能继续跟随物理鼠标的移动。
+    private func clickPosition() -> CGPoint {
+        let actual = CGEvent(source: nil)?.location ?? .zero
+        stateLock.lock()
+        let physicalAt = lastPhysicalPointerAt
+        stateLock.unlock()
+        // 只有最近一次指针输入确实来自摇杆时才采用未追上的 virtualCursor。
+        // 真实鼠标一旦接管，就立即以系统光标为准，不能继续沿用旧虚拟坐标。
+        if CACurrentMediaTime() - lastMoveAt < 0.15, lastMoveAt > physicalAt, let vc = virtualCursor {
+            return vc
+        }
+        return actual
+    }
+
     /// 合成点击前把光标下的普通窗口及其应用激活到前台。
     /// 注入的 mouseDown 与真实鼠标不同：可能只把事件派发给窗口内容，却
     /// 不会触发系统的“点击即激活”，导致之后注入的快捷键（如刷新 ⌘R）
@@ -3863,32 +3955,65 @@ final class Engine: ObservableObject {
     }
 
     private func mouseDown(_ b: CGMouseButton, _ t: CGEventType) {
-        let p = CGEvent(source: nil)?.location ?? .zero
-        virtualCursor = p
+        let clickPos = clickPosition()
+        virtualCursor = clickPos
         mouseDownAt = Date()
         switch b {
-        case .left: leftHeld = true
-        case .right: rightHeld = true
-        default: centerHeld = true
+        case .left:
+            leftHeld = true; leftPress = MousePress(point: clickPos, at: CACurrentMediaTime())
+        case .right:
+            rightHeld = true; rightPress = MousePress(point: clickPos, at: CACurrentMediaTime())
+        default:
+            centerHeld = true; centerPress = MousePress(point: clickPos, at: CACurrentMediaTime())
         }
-        activateWindowUnderCursor(at: p)
+        activateWindowUnderCursor(at: clickPos)
         // 先发一个 mouseMoved 更新 hover/hit-test，否则 App 自己合成的 mouseDown 会被系统忽略
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        markSyntheticPointer(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: clickPos, mouseButton: .left))?.post(tap: .cghidEventTap)
         usleep(8_000)
-        let e = CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: p, mouseButton: b)
+        let e = markSyntheticPointer(CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: clickPos, mouseButton: b))
         e?.post(tap: .cghidEventTap)
     }
 
     private func mouseUp(_ b: CGMouseButton, _ t: CGEventType) {
-        let p = CGEvent(source: nil)?.location ?? .zero
+        let p = mouseUpPosition(for: b)
         virtualCursor = p
         switch b {
-        case .left: leftHeld = false
-        case .right: rightHeld = false
-        default: centerHeld = false
+        case .left:
+            leftHeld = false; leftPress = nil
+        case .right:
+            rightHeld = false; rightPress = nil
+        default:
+            centerHeld = false; centerPress = nil
         }
-        let e = CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: p, mouseButton: b)
+        let e = markSyntheticPointer(CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: p, mouseButton: b))
         e?.post(tap: .cghidEventTap)
+    }
+
+    private func heldPress(for b: CGMouseButton) -> MousePress? {
+        switch b {
+        case .left: return leftPress
+        case .right: return rightPress
+        default: return centerPress
+        }
+    }
+
+    private func updateHeldPosition(_ point: CGPoint) {
+        let now = CACurrentMediaTime()
+        if leftHeld { leftPress = MousePress(point: point, at: now) }
+        if rightHeld { rightPress = MousePress(point: point, at: now) }
+        if centerHeld { centerPress = MousePress(point: point, at: now) }
+    }
+
+    /// 按下后没有任何新指针输入时，松开必须回到按压时的同一坐标；
+    /// 若期间摇杆继续拖动或真实鼠标接管，则使用当前指针位置。
+    private func mouseUpPosition(for b: CGMouseButton) -> CGPoint {
+        stateLock.lock()
+        let physicalAt = lastPhysicalPointerAt
+        stateLock.unlock()
+        if let press = heldPress(for: b), lastMoveAt <= press.at, physicalAt <= press.at {
+            return press.point
+        }
+        return clickPosition()
     }
 
     /// 把所有仍按着的鼠标键弹起来（暂停、断连、切换模式时调用）
@@ -3906,15 +4031,16 @@ final class Engine: ObservableObject {
     }
 
     private func leftDown() {
-        let p = CGEvent(source: nil)?.location ?? .zero
-        virtualCursor = p
+        let clickPos = clickPosition()
+        virtualCursor = clickPos
         mouseDownAt = Date()
         leftHeld = true
-        activateWindowUnderCursor(at: p)
+        leftPress = MousePress(point: clickPos, at: CACurrentMediaTime())
+        activateWindowUnderCursor(at: clickPos)
         // 先发一个 mouseMoved 更新 hover/hit-test，否则 App 自己合成的点击不会触发按钮
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        markSyntheticPointer(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: clickPos, mouseButton: .left))?.post(tap: .cghidEventTap)
         usleep(8_000)
-        let e = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left)
+        let e = markSyntheticPointer(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: clickPos, mouseButton: .left))
         let now = Date()
         let state: Int64 = now.timeIntervalSince(lastLeftClick) < 0.35 ? 2 : 1
         e?.setIntegerValueField(.mouseEventClickState, value: state)
@@ -4722,6 +4848,9 @@ struct ControlPanelView: View {
     private var stickRows: [(String, String)] {
         if engine.mode == .rider {
             return [("左摇杆", "前进 / 后退 / 左右转向")]
+        }
+        if engine.mode == .browser {
+            return [("左摇杆", "移动鼠标"), ("右摇杆", "滚动"), ("M1 + 右摇杆", "← 后退 / → 前进")]
         }
         return [("左摇杆", "移动鼠标"), ("右摇杆", "滚动")]
     }

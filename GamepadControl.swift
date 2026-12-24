@@ -66,6 +66,13 @@ struct PadState: Equatable {
     var buttons: Set<Int> = []
 }
 
+/// 手柄 HID 协议。北通鲲鹏20 在接收器/有线模式下可能回退成 Switch Pro 模式，
+/// 需要单独解析 0x30 报文。
+private enum HIDProtocol {
+    case xinput
+    case switchPro
+}
+
 struct LogLine: Identifiable {
     let id = UUID()
     let t: String
@@ -1563,7 +1570,12 @@ final class Engine: ObservableObject {
     private let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
     private var device: IOHIDDevice?
     private var hidThread: Thread?
+    private let hidModeLock = NSLock()
+    private var hidExclusiveDesired = true
+    private var hidExclusiveActive = true
+    private var hidRunLoop: CFRunLoop?
     private var latest: [UInt8] = []      // 由 stateLock 保护
+    private var hidProtocol: HIDProtocol = .xinput     // 由 stateLock 保护
     private var lastInputReportAt = Date.distantPast   // 由 stateLock 保护
     private let stateLock = NSLock()
     private let tickQueue = DispatchQueue(label: "local.oychao.gamepad.tick", qos: .userInteractive)
@@ -2791,11 +2803,24 @@ final class Engine: ObservableObject {
         // 主 RunLoop 的 defaultMode 回调不再触发，手柄会像是失效。
         let t = Thread { [weak self] in
             guard let self else { return }
+            let runLoop = CFRunLoopGetCurrent()!
+            self.hidModeLock.lock()
+            self.hidRunLoop = runLoop
+            let exclusive = self.hidExclusiveDesired
+            self.hidModeLock.unlock()
             let gamepad: [String: Any] = [
                 kIOHIDDeviceUsagePageKey as String: 1,
                 kIOHIDDeviceUsageKey as String: 5,
             ]
-            IOHIDManagerSetDeviceMatchingMultiple(self.manager, [gamepad] as CFArray)
+            // 鲲鹏20 回退到 Switch Pro 模式时，主接口是 usagePage 1 / usage 4，
+            // 而不是标准 Game Pad 的 usage 5。
+            let switchPad: [String: Any] = [
+                kIOHIDDeviceUsagePageKey as String: 1,
+                kIOHIDDeviceUsageKey as String: 4,
+                kIOHIDVendorIDKey as String: 0x057E,
+                kIOHIDProductIDKey as String: 0x2009,
+            ]
+            IOHIDManagerSetDeviceMatchingMultiple(self.manager, [gamepad, switchPad] as CFArray)
             IOHIDManagerRegisterDeviceMatchingCallback(self.manager, { ctx, _, _, dev in
                 guard let ctx else { return }
                 Unmanaged<Engine>.fromOpaque(ctx).takeUnretainedValue().attach(dev)
@@ -2804,8 +2829,25 @@ final class Engine: ObservableObject {
                 guard let ctx else { return }
                 Unmanaged<Engine>.fromOpaque(ctx).takeUnretainedValue().detach(dev)
             }, Unmanaged.passUnretained(self).toOpaque())
-            IOHIDManagerScheduleWithRunLoop(self.manager, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
-            IOHIDManagerOpen(self.manager, IOOptionBits(kIOHIDOptionsTypeNone))
+            IOHIDManagerScheduleWithRunLoop(self.manager, runLoop, CFRunLoopMode.defaultMode.rawValue)
+            var openResult = IOHIDManagerOpen(self.manager,
+                                              IOOptionBits(exclusive ? kIOHIDOptionsTypeSeizeDevice : kIOHIDOptionsTypeNone))
+            var activeExclusive = exclusive
+            if openResult != kIOReturnSuccess && exclusive {
+                DiagnosticsLog.shared.log("手柄独占打开失败 0x\(String(openResult, radix: 16))，回退共享模式")
+                openResult = IOHIDManagerOpen(self.manager, IOOptionBits(kIOHIDOptionsTypeNone))
+                activeExclusive = false
+            }
+            if openResult != kIOReturnSuccess {
+                DiagnosticsLog.shared.log("手柄 HID 管理器打开失败 0x\(String(openResult, radix: 16))")
+                activeExclusive = false
+            }
+            self.hidModeLock.lock()
+            self.hidExclusiveActive = activeExclusive
+            self.hidModeLock.unlock()
+            if openResult == kIOReturnSuccess {
+                DiagnosticsLog.shared.log("手柄\(activeExclusive ? "独占" : "共享")模式已启用")
+            }
             CFRunLoopRun()
         }
         t.name = "gamepad-hid"
@@ -2814,20 +2856,75 @@ final class Engine: ObservableObject {
         t.start()
     }
 
+    /// 控制期间独占手柄，避免系统 GameController 同时接收按键；网页直通或暂停时释放。
+    private func requestHIDExclusiveMode(_ exclusive: Bool) {
+        hidModeLock.lock()
+        guard hidExclusiveDesired != exclusive else {
+            hidModeLock.unlock()
+            return
+        }
+        hidExclusiveDesired = exclusive
+        let runLoop = hidRunLoop
+        hidModeLock.unlock()
+        guard let runLoop else { return }
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            self?.applyHIDExclusiveMode()
+        }
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    /// 只能在 HID 线程的 RunLoop 上调用。
+    private func applyHIDExclusiveMode() {
+        hidModeLock.lock()
+        let desired = hidExclusiveDesired
+        let current = hidExclusiveActive
+        hidModeLock.unlock()
+        guard desired != current else { return }
+
+        let oldOption = current ? kIOHIDOptionsTypeSeizeDevice : kIOHIDOptionsTypeNone
+        let newOption = desired ? kIOHIDOptionsTypeSeizeDevice : kIOHIDOptionsTypeNone
+
+        if let dev = device {
+            IOHIDDeviceClose(dev, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+        _ = IOHIDManagerClose(manager, IOOptionBits(oldOption))
+        let managerOpened = IOHIDManagerOpen(manager, IOOptionBits(newOption)) == kIOReturnSuccess
+        if managerOpened, let dev = device {
+            if IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess {
+                IOHIDDeviceRegisterInputReportCallback(dev, buf, 64, { ctx, _, _, _, _, report, len in
+                    guard let ctx else { return }
+                    Unmanaged<Engine>.fromOpaque(ctx).takeUnretainedValue().ingest(report, len)
+                }, Unmanaged.passUnretained(self).toOpaque())
+                IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
+            }
+        }
+
+        hidModeLock.lock()
+        if managerOpened { hidExclusiveActive = desired }
+        hidModeLock.unlock()
+        DiagnosticsLog.shared.log("手柄\(desired ? "独占" : "共享")模式\(managerOpened ? "已启用" : "切换失败")")
+    }
+
     private func attach(_ dev: IOHIDDevice) {
         device = dev
         lastHIDReportAt = nil
+        let product = IOHIDDeviceGetProperty(dev, kIOHIDProductKey as CFString) as? String ?? "手柄"
+        let bus = IOHIDDeviceGetProperty(dev, kIOHIDTransportKey as CFString) as? String ?? "—"
+        let vid = IOHIDDeviceGetProperty(dev, kIOHIDVendorIDKey as CFString) as? Int ?? 0
+        let pid = IOHIDDeviceGetProperty(dev, kIOHIDProductIDKey as CFString) as? Int ?? 0
+        let protocolType: HIDProtocol = (vid == 0x057E && pid == 0x2009) ? .switchPro : .xinput
+        stateLock.lock()
+        latest = []
+        hidProtocol = protocolType
+        stateLock.unlock()
         IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone))
         IOHIDDeviceRegisterInputReportCallback(dev, buf, 64, { ctx, _, _, _, _, report, len in
             guard let ctx else { return }
             Unmanaged<Engine>.fromOpaque(ctx).takeUnretainedValue().ingest(report, len)
         }, Unmanaged.passUnretained(self).toOpaque())
         IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
-        let product = IOHIDDeviceGetProperty(dev, kIOHIDProductKey as CFString) as? String ?? "手柄"
-        let bus = IOHIDDeviceGetProperty(dev, kIOHIDTransportKey as CFString) as? String ?? "—"
-        let vid = IOHIDDeviceGetProperty(dev, kIOHIDVendorIDKey as CFString) as? Int ?? 0
-        let pid = IOHIDDeviceGetProperty(dev, kIOHIDProductIDKey as CFString) as? Int ?? 0
-        let name = String(format: "%@  %04X:%04X", product, vid, pid)
+        let name = String(format: "%@  %04X:%04X%@", product, vid, pid,
+                          protocolType == .switchPro ? "（Switch 模式）" : "")
         DiagnosticsLog.shared.log("手柄已连接 \(name)")
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -2846,6 +2943,7 @@ final class Engine: ObservableObject {
         DiagnosticsLog.shared.log("手柄已断开")
         stateLock.lock()
         latest = []
+        hidProtocol = .xinput
         stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -2900,8 +2998,10 @@ final class Engine: ObservableObject {
             }
         }
         var snap = raw
-        snap.buttons.remove(30)
-        snap.buttons.remove(31)
+        // 动作映射内部用 30/31 表示 LT/RT；测试器的按键格沿用 9/10 这个历史编号。
+        // 这里把 30/31 镜像成 9/10，保证 XInput 与 Switch 模式下测试器显示一致。
+        if snap.buttons.remove(30) != nil { snap.buttons.insert(9) }
+        if snap.buttons.remove(31) != nil { snap.buttons.insert(10) }
         if snap.buttons != prevLogSnap.buttons || snap.hat != prevLogSnap.hat {
             var logs: [String] = []
             for n in snap.buttons.subtracting(prevLogSnap.buttons).sorted() { logs.append("btn \(n)  ↓") }
@@ -2985,10 +3085,12 @@ final class Engine: ObservableObject {
     }
 
     private func state() -> PadState {
-        var s = PadState()
         stateLock.lock()
         let b = latest
+        let protocolType = hidProtocol
         stateLock.unlock()
+        if protocolType == .switchPro { return parseSwitchPro(b) }
+        var s = PadState()
         guard b.count >= 11 else { return s }
         s.lx = Int(b[5]); s.ly = Int(b[6])
         s.rx = Int(b[7]); s.ry = Int(b[8])
@@ -2999,6 +3101,62 @@ final class Engine: ObservableObject {
         for n in 9...15 where (b[4] >> (n - 9)) & 1 == 1 { s.buttons.insert(n) }
         if s.lt > 60 { s.buttons.insert(30) }
         if s.rt > 60 { s.buttons.insert(31) }
+        return s
+    }
+
+    /// Switch Pro 0x30 完整输入报文：
+    /// 0=报告 ID，1=计数器，2=电量/连接信息，3-5=按键，6-8=左摇杆，
+    /// 9-11=右摇杆，12=振动，13 起是 IMU。
+    private func parseSwitchPro(_ b: [UInt8]) -> PadState {
+        var s = PadState()
+        guard b.count >= 12, b[0] == 0x30 else { return s }
+
+        let lxRaw = Int(b[6]) | ((Int(b[7]) & 0x0F) << 8)
+        let lyRaw = (Int(b[7]) >> 4) | (Int(b[8]) << 4)
+        let rxRaw = Int(b[9]) | ((Int(b[10]) & 0x0F) << 8)
+        let ryRaw = (Int(b[10]) >> 4) | (Int(b[11]) << 4)
+        s.lx = max(0, min(255, lxRaw >> 4))
+        s.rx = max(0, min(255, rxRaw >> 4))
+        // Switch Pro 的 Y 轴是「上=大值」；本 App 沿用 XInput 的「上=小值」约定。
+        s.ly = max(0, min(255, 255 - (lyRaw >> 4)))
+        s.ry = max(0, min(255, 255 - (ryRaw >> 4)))
+
+        // Switch 的 A/B、X/Y 与手柄物理标识相反；按手柄上的物理标识映射，
+        // 让 A 仍然对应本 App 的 A（按钮 1）。
+        let b3 = b[3]
+        let b4 = b[4]
+        let b5 = b[5]
+        if b3 & 0x04 != 0 { s.buttons.insert(1) }   // 物理 A
+        if b3 & 0x08 != 0 { s.buttons.insert(2) }   // 物理 B
+        if b3 & 0x01 != 0 { s.buttons.insert(4) }   // 物理 X
+        if b3 & 0x02 != 0 { s.buttons.insert(5) }   // 物理 Y
+        if b5 & 0x40 != 0 { s.buttons.insert(7) }   // LB / L
+        if b3 & 0x40 != 0 { s.buttons.insert(8) }   // RB / R
+        if b4 & 0x01 != 0 { s.buttons.insert(11) }  // Minus -> Back
+        if b4 & 0x02 != 0 { s.buttons.insert(12) }  // Plus -> Start
+        if b4 & 0x10 != 0 { s.buttons.insert(13) }  // Home
+        // 鲲鹏20 在 Switch 模式下把物理 M1/M2 上报成左右摇杆按下位。
+        // 这里按左右背键位置映射回 App 的 M1/M2（14/15）。
+        if b4 & 0x08 != 0 { s.buttons.insert(14) }
+        if b4 & 0x04 != 0 { s.buttons.insert(15) }
+
+        if b5 & 0x80 != 0 { s.lt = 255 }            // ZL
+        if b3 & 0x80 != 0 { s.rt = 255 }            // ZR
+        if s.lt > 60 { s.buttons.insert(30) }
+        if s.rt > 60 { s.buttons.insert(31) }
+
+        let up = b5 & 0x02 != 0
+        let down = b5 & 0x01 != 0
+        let left = b5 & 0x08 != 0
+        let right = b5 & 0x04 != 0
+        if up && right { s.hat = 1 }
+        else if right && down { s.hat = 3 }
+        else if down && left { s.hat = 5 }
+        else if up && left { s.hat = 7 }
+        else if up { s.hat = 0 }
+        else if right { s.hat = 2 }
+        else if down { s.hat = 4 }
+        else if left { s.hat = 6 }
         return s
     }
 
@@ -3127,6 +3285,7 @@ final class Engine: ObservableObject {
         let bridgeState = gameBridge.state()
         let holding = bridgeState.holding
         let overriding = bridgeState.overriding
+        requestHIDExclusiveMode(enabled && !holding)
         if holding != gameBridgeHeld {
             gameBridgeHeld = holding
             DiagnosticsLog.shared.log(holding ? "网页接管，暂停键鼠输出" : "网页交还，恢复键鼠输出")
@@ -4331,7 +4490,7 @@ private struct CustomActionEditorSheet: View {
                 }
             }
             .pickerStyle(.segmented)
-            .onChange(of: type) { _, _ in
+            .onChange(of: type) { _ in
                 recorder.stop()
                 validationMessage = nil
             }
@@ -5925,7 +6084,7 @@ struct FloatingBallView: View {
             ingest(hudInput.snapshot)
             scheduleIdleTransition()
         }
-        .onChange(of: hudInput.snapshot) { _, newSnapshot in
+        .onChange(of: hudInput.snapshot) { newSnapshot in
             ingest(newSnapshot)
             let active = ballInput(newSnapshot).active
             if active != wasInputActive {
@@ -5933,7 +6092,7 @@ struct FloatingBallView: View {
                 scheduleIdleTransition()
             }
         }
-        .onChange(of: engine.lastAction) { _, _ in
+        .onChange(of: engine.lastAction) { _ in
             pulse = true
             scheduleIdleTransition()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {

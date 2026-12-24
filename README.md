@@ -1,11 +1,22 @@
 # 手柄鼠标控制（macOS 原生）
 
-把北通鲲鹏20 手柄（`20BC:5128`）当鼠标 + 快捷键遥控器用。
+把北通鲲鹏20 手柄（XInput 的 `20BC` 系列，或 Switch Pro 模式 `057E:2009`）当鼠标 + 快捷键遥控器用。
 IOKit 直读 HID 报文，用 CGEvent 注入鼠标/键盘事件。
+
+## 手柄连接模式
+
+- **XInput 模式**：匹配 `usagePage 1 / usage 5` 的标准游戏手柄接口（北通鲲鹏20 的 `20BC` 系列，接收器模式下可能显示为 `BTP-KP20 BFM`）。此模式会读取 LT/RT 的 0–255 模拟量。
+- **Switch Pro 模式**：macOS 下接收器或 USB 有线连接可能回退为 `057E:2009`（产品名常见 `BTP-KP20 NS`）。App 同样可以连接，并在日志里显示“（Switch 模式）”。
+  - 物理 A/B/X/Y 按手柄上的标识映射到 App 的 A/B/X/Y；十字键、LB/RB、Back/Start、Home 按标准 Switch Pro 0x30 报文解码。
+  - ZL/ZR 映射为 LT/RT，属于数字量，没有模拟行程。
+  - 鲲鹏20 在 Switch 模式下把物理 M1/M2 上报为左右摇杆按下位，App 已映射回 M1/M2；因此按左右摇杆也会触发 M1/M2 组合键。
+  - 摇杆 12 位原始值会转换成 8 位，并把 Y 轴反向成 App 的 XInput 约定（上=小值）。
+  - TURBO 键在 Switch 模式下不由固件上报，App 不支持映射。
+- **独占与直通**：正常控制期间 App 以独占方式打开 HID 设备（`IOHIDManager` 的 seize 模式），系统 GameController 和其他 App 不会同时收到按键/摇杆。系统设置里可能仍能枚举到这个手柄，但输入不会响应。网页直通或暂停控制时 App 会自动改为共享模式，方便浏览器/其他应用使用手柄；恢复控制后会重新独占。
 
 ## 安装
 
-1. 从 [Releases](https://github.com/oychao1988/gamepad-control/releases/tag/v1.1) 下载 `GamepadMouseControl-1.1.dmg`（或自己运行 `./package.sh` 生成）。
+1. 从 [Releases](https://github.com/oychao1988/gamepad-control/releases) 下载对应版本的 DMG，或自己运行 `./package.sh` 生成当前源码的通用版 `GamepadMouseControl-<版本>-universal.dmg`（同时支持 Apple 芯片和 Intel，最低 macOS 13.0）。
 2. 双击 DMG，把「手柄鼠标控制」拖进 Applications。
 3. 首次打开如果提示“来自身份不明的开发者”，右键 App → 「打开」。
 4. 首次启动会请求「辅助功能」权限：系统设置 → 隐私与安全性 → 辅助功能，打开开关。
@@ -15,8 +26,19 @@ IOKit 直读 HID 报文，用 CGEvent 注入鼠标/键盘事件。
 
 ## 签名与授权
 
-App 用本地自签名证书 `Oychao Local Code Signing`（`certs/` 目录，**别删 key.pem**）签名，
-重建后签名身份不变，辅助功能授权不会掉。`./build.sh` 会自动找这个身份，找不到才回退 ad-hoc。
+App 优先使用本地自签证书 `GamepadControl Local Code Signing`。证书、私钥和专用钥匙串放在 `certs/` 目录（不提交 Git，**别删 `key.pem`、`signing.keychain-db`、`keychain.pass`**）：
+
+```bash
+./setup-signing.sh   # 新机器首次运行：生成本地证书、私钥和专用钥匙串
+```
+
+之后 `./build.sh` 会自动使用这个身份，重建后签名要求不变，辅助功能授权不会掉。若本机只有旧的 `Oychao Local Code Signing` 身份（在登录钥匙串里），构建脚本仍会兼容使用；两者都找不到才回退 ad-hoc。
+
+如果更换过签名身份后，系统设置里看起来已开启但 App 仍提示需授权，这是旧的 TCC 授权仍绑定旧签名。重置该 App 的授权记录后再重新勾选即可（本机 macOS 27 需要 `sudo`）：
+
+```bash
+sudo tccutil reset Accessibility local.oychao.gamepad-control
+```
 
 ## 首次使用：必须授权
 
@@ -30,10 +52,18 @@ App 用本地自签名证书 `Oychao Local Code Signing`（`certs/` 目录，**�
 ## 用法
 
 ```bash
-./build.sh          # 编译到 手柄鼠标控制.app
+./setup-signing.sh   # 首次：生成本地签名身份（可选；已有稳定身份则跳过）
+./build.sh          # 编译通用二进制到 手柄鼠标控制.app（默认 arm64 + x86_64，最低 macOS 13.0）
 open 手柄鼠标控制.app
-./package.sh        # 打包成 手柄鼠标控制-1.1.dmg（App + Applications 快捷方式）
+./package.sh        # 打包成 GamepadMouseControl-<版本>-universal.dmg（App + Applications 快捷方式）
 ```
+
+## 版本与多架构产物
+
+- 版本号来自仓库根目录的 `VERSION` 文件，可用环境变量临时覆盖，例如 `VERSION=1.3 ./build.sh`；`CFBundleVersion` 默认取当前 Git 提交数，也可用 `BUILD_NUMBER=...` 覆盖。
+- 默认同时编译 `arm64` 和 `x86_64`，再用 `lipo` 合并成一个通用二进制。只构建当前机器架构可运行 `ARCHS="$(uname -m)" ./build.sh`。
+- 最低系统版本默认 `13.0`，可用 `MACOS_MIN=...` 覆盖，并会同步写入 `LSMinimumSystemVersion`。
+- `*.app`、`*.dmg` 等构建产物不提交 Git，通过 GitHub Releases 分发；发布文件名包含版本号和 `universal` 标识。
 
 App 图标在 `assets/icon/`：`build.sh` 会把 `AppIcon.icns` 打进 `Contents/Resources`。
 改图请编辑 `assets/icon/make_icon.py` 后重新运行（需要 Pillow），会重新生成 1024 图和 icns。

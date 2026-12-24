@@ -10,6 +10,48 @@ BIN="GamepadControl"
 # 默认仍输出到仓库根目录；打包脚本会把它指向临时隔离目录。
 OUTPUT_APP="${OUTPUT_APP:-$ROOT/$APP}"
 
+# 在任何编译或删除操作之前校验输出路径：默认构建可以覆盖仓库根目录的
+# 手柄鼠标控制.app，但绝不能把仓库根目录本身、根目录「.」，或文件系统根
+# 当作输出目标交给后面的 rm -rf。
+case "$(basename "$OUTPUT_APP")" in
+  ""|"."|"..")
+    echo "error: invalid OUTPUT_APP basename, got $OUTPUT_APP" >&2
+    exit 1
+    ;;
+esac
+CANONICAL_PARENT="$(cd "$(dirname "$OUTPUT_APP")" 2>/dev/null && pwd)" || {
+  echo "error: cannot canonicalize OUTPUT_APP=$OUTPUT_APP (parent directory must exist)" >&2
+  exit 1
+}
+CANONICAL_OUTPUT="$CANONICAL_PARENT/$(basename "$OUTPUT_APP")"
+CANONICAL_OUTPUT="${CANONICAL_OUTPUT//\/\//\/}"
+if [ "$CANONICAL_OUTPUT" = "$ROOT" ] || [ "$CANONICAL_OUTPUT" = "/" ]; then
+  echo "error: refusing to use repository root or filesystem root as OUTPUT_APP: $OUTPUT_APP" >&2
+  exit 1
+fi
+case "${CANONICAL_OUTPUT##*/}" in
+  *.app) ;;
+  *)
+    echo "error: OUTPUT_APP must name an .app bundle, got $OUTPUT_APP" >&2
+    exit 1
+    ;;
+esac
+comp="${CANONICAL_OUTPUT//\// }"
+for part in $comp; do
+  if [ "$part" = ".." ]; then
+    echo "error: OUTPUT_APP contains path traversal ('..'), got $OUTPUT_APP" >&2
+    exit 1
+  fi
+done
+case "$CANONICAL_OUTPUT" in
+  "$ROOT"/*) ;;
+  /tmp/* | /private/tmp/* | /var/folders/* ) ;;
+  *)
+    echo "error: OUTPUT_APP must be under \$ROOT, /tmp, /private/tmp, or /var/folders, got $OUTPUT_APP" >&2
+    exit 1
+    ;;
+esac
+
 if [ -z "${VERSION:-}" ]; then
   if [ -f VERSION ]; then
     VERSION="$(tr -d '[:space:]' < VERSION)"
@@ -127,63 +169,12 @@ fi
 # 签名后立即在隔离目录严格验证，确保产物本身没有失效的签名或附加数据。
 codesign --verify --deep --strict --verbose=2 "$BUILD_APP"
 
-# Canonicalise OUTPUT_APP: resolve symlinks and .. components, reject path traversal.
-# Allow the path if it ends up under $ROOT or under the system /tmp directory tree,
-# which is where package.sh places its isolated build output.
-CANONICAL_OUTPUT="$(cd "$(dirname "$OUTPUT_APP")" 2>/dev/null && pwd)/$(basename "$OUTPUT_APP")" || {
-  echo "error: cannot canonicalize OUTPUT_APP=$OUTPUT_APP" >&2
-  exit 1
-}
-
-# Reject any path component that is ".." – this prevents traversal outside the
-# intended area regardless of the base directory.
-comp="${CANONICAL_OUTPUT//\// }"
-is_safe=true
-for part in $comp; do
-  if [ "$part" = ".." ]; then
-    is_safe=false
-    break
-  fi
-done
-
-if [ "$is_safe" = false ]; then
-  echo "error: OUTPUT_APP contains path traversal ('..'), got $OUTPUT_APP" >&2
-  exit 1
-fi
-
-# Accept the path if it's under $ROOT, /tmp, /private/tmp, or /var/folders (macOS mktemp default).
-ALLOWED=false
-case "$CANONICAL_OUTPUT" in
-  "$ROOT"/*) ALLOWED=true ;;
-  /tmp/* | /private/tmp/* | /var/folders/* ) ALLOWED=true ;;
-esac
-
-if [ "$ALLOWED" = false ]; then
-  echo "error: OUTPUT_APP must be under \$ROOT, /tmp, /private/tmp, or /var/folders, got $OUTPUT_APP" >&2
-  exit 1
-fi
-
-# When OUTPUT_APP is in /tmp (package.sh isolation mode), redirect build output to a
-# staging subdirectory under $ROOT so the workspace stays under control while still
-# allowing package.sh to produce the DMG from the /tmp location.
+# When OUTPUT_APP is in a temp directory (package.sh isolation mode), the build
+# output is written directly there; package.sh creates the DMG from that staging
+# location. Otherwise it is written under $ROOT.
 BUILD_TARGET="$CANONICAL_OUTPUT"
-if [[ "$CANONICAL_OUTPUT" == "/tmp/"* ]] || [[ "$CANONICAL_OUTPUT" == "/private/tmp/"* ]]; then
-  BUILD_TARGET="$ROOT/staging_$$.app"
-  mkdir -p "$(dirname "$BUILD_TARGET")"
-  rm -rf "$BUILD_TARGET"
-  ditto --norsrc --noqtn "$BUILD_APP" "$BUILD_TARGET"
-else
-  BUILD_TARGET="$CANONICAL_OUTPUT"
-fi
 
 mkdir -p "$(dirname "$BUILD_TARGET")"
-rm -rf "$BUILD_TARGET"
-# --norsrc 避免把临时目录里的资源叉/扩展属性带到产物上；同步服务之后
-# 仍可能自行给工作区内的 .app 附加 FinderInfo，这不影响 DMG 内的干净副本。
-ditto --norsrc --noqtn "$BUILD_APP" "$BUILD_TARGET"
-
-# 非同步目录的最终副本也再校验一次，确保交付文件签名完整。
-codesign --verify --deep --strict "$BUILD_TARGET"mkdir -p "$(dirname "$BUILD_TARGET")"
 rm -rf "$BUILD_TARGET"
 # --norsrc 避免把临时目录里的资源叉/扩展属性带到产物上；同步服务之后
 # 仍可能自行给工作区内的 .app 附加 FinderInfo，这不影响 DMG 内的干净副本。
@@ -194,4 +185,4 @@ codesign --verify --deep --strict "$BUILD_TARGET"
 
 echo "signed with: $IDENTITY"
 echo "verified → $BUILD_APP"
-echo "built → $OUTPUT_APP"
+echo "built → $BUILD_TARGET"

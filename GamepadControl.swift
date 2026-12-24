@@ -1583,6 +1583,7 @@ final class Engine: ObservableObject {
     private var lastInputReportAt = Date.distantPast   // 由 stateLock 保护
     private let stateLock = NSLock()
     private let tickQueue = DispatchQueue(label: "local.oychao.gamepad.tick", qos: .userInteractive)
+    private let tickQueueKey = DispatchSpecificKey<UInt8>()
 
     private var timer: DispatchSourceTimer?
     private let gameBridge = GameBridge()
@@ -1742,6 +1743,7 @@ final class Engine: ObservableObject {
     }
 
     init() {
+        tickQueue.setSpecific(key: tickQueueKey, value: 1)
         controlActivity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .latencyCritical],
             reason: "手柄控制鼠标需要稳定的低延迟输入循环")
@@ -3916,6 +3918,15 @@ final class Engine: ObservableObject {
     /// 仍发到原来的前台应用。这里做一次 best-effort 激活。
     private func activateWindowUnderCursor(at point: CGPoint) {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
+        // Dock、通知中心会常驻一些覆盖整个显示器的透明窗口，且层级高于普通窗口。
+        // 它们不是点击目标，必须跳过继续找后面的真正窗口；否则一些系统上
+        // 这段激活逻辑永远提前返回，第一次点击可能只激活 App 而点不进输入框。
+        var displayBounds = CGDisplayBounds(CGMainDisplayID())
+        var displayID: CGDirectDisplayID = CGMainDisplayID()
+        var displayCount: UInt32 = 0
+        if CGGetDisplaysWithPoint(point, 1, &displayID, &displayCount) == .success, displayCount > 0 {
+            displayBounds = CGDisplayBounds(displayID)
+        }
         var targetPID: pid_t = 0
         for info in list {
             guard let layer = info[kCGWindowLayer as String] as? Int,
@@ -3926,8 +3937,12 @@ final class Engine: ObservableObject {
             guard bounds.contains(point) else { continue }
             // 手柄自己的 HUD / 窗口：保持不抢前台，让合成点击照常落到 HUD。
             if ownerPID == ProcessInfo.processInfo.processIdentifier { return }
-            // 菜单栏、Dock、弹层等不是要激活的普通内容窗口。
-            guard layer == 0 else { return }
+            // 菜单栏、弹层等不是要激活的普通内容窗口；但覆盖整块屏幕的系统
+            // 透明覆盖层要跳过，继续向后寻找真正的点击窗口。
+            guard layer == 0 else {
+                if bounds.insetBy(dx: -1, dy: -1).contains(displayBounds) { continue }
+                return
+            }
             targetPID = ownerPID
             break
         }
@@ -3940,6 +3955,8 @@ final class Engine: ObservableObject {
            let element {
             var axPID: pid_t = 0
             AXUIElementGetPid(element, &axPID)
+            // 真正覆盖在点击位置的若是另一个 App（例如交互弹层），不要越过它去激活底层窗口。
+            guard axPID == targetPID else { return }
             var windowRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &windowRef) == .success,
                let windowRef {
@@ -4016,8 +4033,15 @@ final class Engine: ObservableObject {
         return clickPosition()
     }
 
-    /// 把所有仍按着的鼠标键弹起来（暂停、断连、切换模式时调用）
+    /// 把所有仍按着的鼠标键弹起来（暂停、断连、切换模式时调用）。
+    /// 重置绑定、捕获完成等 UI 操作发生在主线程，而 tick 会在自己的队列上
+    /// 并发读写按键/按压事务状态；这里同步切到 tickQueue，既保证状态串行，
+    /// 也保证调用返回时按键已经真正松开。
     private func releaseAllHeld() {
+        guard DispatchQueue.getSpecific(key: tickQueueKey) != nil else {
+            tickQueue.sync { [weak self] in self?.releaseAllHeld() }
+            return
+        }
         if leftHeld { mouseUp(.left, .leftMouseUp) }
         if rightHeld { mouseUp(.right, .rightMouseUp) }
         if centerHeld { mouseUp(.center, .otherMouseUp) }

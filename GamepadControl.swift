@@ -6248,6 +6248,173 @@ struct FloatingBallView: View {
     }
 }
 
+// MARK: - 可拖动浮层窗口
+
+/// macOS 27 起，AppKit 不再为 `NSHostingView` 内容启动
+/// `isMovableByWindowBackground` 的背景拖动，悬浮球和速查浮层都会拖不动。
+/// 这里保留系统原生拖动路径，同时观察鼠标移动：如果系统没有移动窗口，
+/// 就由手动路径接管。旧系统上原生拖动正常工作时不会触发手动路径。
+private struct BackgroundDragDecider {
+    enum Mode {
+        case idle
+        case tracking(start: NSPoint, grabOffset: NSPoint, initialOrigin: NSPoint)
+        case manual(grabOffset: NSPoint, appliedOrigin: NSPoint)
+        case native
+    }
+
+    private static let movementThreshold: CGFloat = 4
+    /// 原生拖动可能有像素对齐吸附，允许 2pt 误差，避免误判成“系统没有移动”。
+    private static let systemMoveTolerance: CGFloat = 2
+
+    private(set) var mode: Mode = .idle
+
+    var isManual: Bool {
+        if case .manual = mode { return true }
+        return false
+    }
+
+    mutating func begin(startScreenPoint: NSPoint, grabOffset: NSPoint, initialFrameOrigin: NSPoint) {
+        mode = .tracking(start: startScreenPoint,
+                         grabOffset: grabOffset,
+                         initialOrigin: initialFrameOrigin)
+    }
+
+    mutating func dragged(screenPoint: NSPoint, currentFrameOrigin: NSPoint) -> NSPoint? {
+        switch mode {
+        case .idle, .native:
+            return nil
+        case let .tracking(start, offset, initialOrigin):
+            guard !frameMoved(currentFrameOrigin, from: initialOrigin) else {
+                mode = .native
+                return nil
+            }
+            let dx = screenPoint.x - start.x
+            let dy = screenPoint.y - start.y
+            guard dx * dx + dy * dy >= Self.movementThreshold * Self.movementThreshold else { return nil }
+            return applyingManualMove(screenPoint: screenPoint, grabOffset: offset)
+        case let .manual(offset, applied):
+            guard !frameMoved(currentFrameOrigin, from: applied) else {
+                mode = .native
+                return nil
+            }
+            return applyingManualMove(screenPoint: screenPoint, grabOffset: offset)
+        }
+    }
+
+    mutating func end() {
+        mode = .idle
+    }
+
+    private func frameMoved(_ origin: NSPoint, from reference: NSPoint) -> Bool {
+        abs(origin.x - reference.x) > Self.systemMoveTolerance
+            || abs(origin.y - reference.y) > Self.systemMoveTolerance
+    }
+
+    private mutating func applyingManualMove(screenPoint: NSPoint, grabOffset: NSPoint) -> NSPoint {
+        let target = NSPoint(x: screenPoint.x - grabOffset.x, y: screenPoint.y - grabOffset.y)
+        mode = .manual(grabOffset: grabOffset, appliedOrigin: target)
+        return target
+    }
+}
+
+/// 可在背景上拖动的浮层窗口。
+final class DraggablePanel: NSPanel {
+    enum DragRegion {
+        /// 不接管；只使用系统原生背景拖动。
+        case none
+        /// 整个窗口都可以拖动。
+        case wholeWindow
+        /// 只允许从 `WindowDragHandleView` 标记的区域拖动（用于带按钮的浮层）。
+        case markedHandles
+    }
+
+    var dragRegion: DragRegion = .none {
+        didSet { dragDecider.end() }
+    }
+    private var dragDecider = BackgroundDragDecider()
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            beginDragIfEligible(event)
+            super.sendEvent(event)
+        case .leftMouseDragged:
+            if continueDrag() { return }
+            super.sendEvent(event)
+        case .leftMouseUp:
+            let wasManual = dragDecider.isManual
+            dragDecider.end()
+            // 手动拖动已经移动了窗口，吞掉抬起事件，避免底下的控件把这次拖动当成点击。
+            if wasManual { return }
+            super.sendEvent(event)
+        default:
+            super.sendEvent(event)
+        }
+    }
+
+    override func resignKey() {
+        dragDecider.end()
+        super.resignKey()
+    }
+
+    override func orderOut(_ sender: Any?) {
+        dragDecider.end()
+        super.orderOut(sender)
+    }
+
+    private func beginDragIfEligible(_ event: NSEvent) {
+        dragDecider.end()
+        guard let contentView else { return }
+        switch dragRegion {
+        case .none:
+            return
+        case .wholeWindow:
+            break
+        case .markedHandles:
+            let point = contentView.convert(event.locationInWindow, from: nil)
+            guard containsDragHandle(point, in: contentView) else { return }
+        }
+        dragDecider.begin(startScreenPoint: NSEvent.mouseLocation,
+                          grabOffset: event.locationInWindow,
+                          initialFrameOrigin: frame.origin)
+    }
+
+    private func continueDrag() -> Bool {
+        guard NSEvent.pressedMouseButtons & 0x1 != 0 else {
+            dragDecider.end()
+            return false
+        }
+        guard let target = dragDecider.dragged(screenPoint: NSEvent.mouseLocation,
+                                               currentFrameOrigin: frame.origin) else {
+            return dragDecider.isManual
+        }
+        setFrameOrigin(target)
+        return true
+    }
+
+    private func containsDragHandle(_ point: NSPoint, in contentView: NSView) -> Bool {
+        var stack: [NSView] = [contentView]
+        while let view = stack.popLast() {
+            if view is WindowDragHandleView {
+                let rect = view.convert(view.bounds, to: contentView)
+                if rect.contains(point) { return true }
+            }
+            stack.append(contentsOf: view.subviews)
+        }
+        return false
+    }
+}
+
+/// SwiftUI 里给浮层标题栏加的可拖动标记（不可见、不拦截点击）。
+final class WindowDragHandleView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+struct WindowDragHandle: NSViewRepresentable {
+    func makeNSView(context: Context) -> WindowDragHandleView { WindowDragHandleView() }
+    func updateNSView(_ nsView: WindowDragHandleView, context: Context) {}
+}
+
 final class HUDController {
     private var panel: NSPanel?
     private var cancellables: Set<AnyCancellable> = []
@@ -6255,9 +6422,10 @@ final class HUDController {
     func attach(engine: Engine) {
         let host = NSHostingView(rootView: FloatingBallView(engine: engine, hudInput: engine.hudInput))
         // 188 面板 = 148 内容 + 四周 20pt 透明留白，避免按住时的光晕被窗口裁成方框。
-        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 188, height: 188),
-                        styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
+        let p = DraggablePanel(contentRect: NSRect(x: 0, y: 0, width: 188, height: 188),
+                               styleMask: [.borderless, .nonactivatingPanel],
+                               backing: .buffered, defer: false)
+        p.dragRegion = .wholeWindow
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
@@ -6307,16 +6475,19 @@ struct KeymapOverlayView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "gamecontroller.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(accent)
-                Text("按键映射")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.9))
-                Text("· \(engine.currentProfile.name)")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.45))
-                Spacer()
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "gamecontroller.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(accent)
+                    Text("按键映射")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.9))
+                    Text("· \(engine.currentProfile.name)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.45))
+                    Spacer(minLength: 0)
+                }
+                .background(WindowDragHandle())
                 PressButton(title: "关闭") { engine.showKeymapOverlay = false }
             }
 
@@ -6402,9 +6573,10 @@ final class KeymapPanelController {
         let width: CGFloat = 760
         let height: CGFloat = 540
         let host = NSHostingView(rootView: KeymapOverlayView(engine: engine))
-        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                        styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
+        let p = DraggablePanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                               styleMask: [.borderless, .nonactivatingPanel],
+                               backing: .buffered, defer: false)
+        p.dragRegion = .markedHandles
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false

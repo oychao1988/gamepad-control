@@ -4334,12 +4334,39 @@ final class Engine: ObservableObject {
     }
 
     private func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
+        // 只给主键事件带 flags 会让系统把修饰键留在“按下”状态（实测 Command 会一直卡住），
+        // 之后的合成鼠标点击就会变成 ⌘+点击——浏览器里表现为点标签多选、点链接新开标签页。
+        // 像真实键盘一样显式发出修饰键的 flagsChanged 按下/抬起，结束时会话的修饰键状态是干净的。
+        let modifierKeys: [(flag: CGEventFlags, code: CGKeyCode)] = [
+            (.maskCommand, 55),
+            (.maskShift, 56),
+            (.maskAlternate, 58),
+            (.maskControl, 59),
+        ]
+        let active = modifierKeys.filter { flags.contains($0.flag) }
+        var held: CGEventFlags = []
+        for m in active {
+            held.insert(m.flag)
+            let e = CGEvent(keyboardEventSource: src, virtualKey: m.code, keyDown: true)
+            e?.type = .flagsChanged
+            e?.flags = held
+            e?.post(tap: .cghidEventTap)
+            usleep(2_000)
+        }
         let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)
         down?.flags = flags
         down?.post(tap: .cghidEventTap)
         let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)
         up?.flags = flags
         up?.post(tap: .cghidEventTap)
+        for m in active.reversed() {
+            held.remove(m.flag)
+            let e = CGEvent(keyboardEventSource: src, virtualKey: m.code, keyDown: false)
+            e?.type = .flagsChanged
+            e?.flags = held
+            e?.post(tap: .cghidEventTap)
+            usleep(2_000)
+        }
     }
 
     private func mediaKey(_ k: Int32) {

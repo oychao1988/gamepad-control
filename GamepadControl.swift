@@ -3533,17 +3533,14 @@ final class Engine: ObservableObject {
         // M1+M2 同时按住时不再算作 M1/M2 的层键，避免触发 M1/M2 + 其他键的组合（复制、截图等）。
         let bothPaddles = s.buttons.contains(14) && s.buttons.contains(15)
         let layerKey = bothPaddles ? 0 : (s.buttons.contains(14) ? 14 : (s.buttons.contains(15) ? 15 : 0))
-        let browserHistoryLayer = tickModeNow == .browser && layerKey == 14
+        let browserHistoryLayer = tickModeNow != .rider && layerKey == 14
         if tickModeNow != .rider {
             if layerKey == 15 {
                 r3Stick(s)
             } else if browserHistoryLayer {
-                // M1 层：左摇杆照常移动光标；浏览器配置下右摇杆控制历史前进/后退并屏蔽横向滚动
+                // M1 层：左摇杆照常移动光标；右摇杆左右控制历史前进/后退并屏蔽横向滚动
                 browserHistory(s)
                 moveMouse(s, horizontalOnly: true, horizontalScroll: false)
-            } else if layerKey == 14 {
-                // M1 层：左摇杆照常移动光标，右摇杆横向滚动
-                moveMouse(s, horizontalOnly: true)
             } else {
                 // 除 Rider 模式外保留光标移动（模式只换按键映射），右摇杆滚动
                 moveMouse(s)
@@ -3804,7 +3801,7 @@ final class Engine: ObservableObject {
         return best
     }
 
-    /// 浏览器配置：M1 + 右摇杆左右 = 后退 / 前进。同一方向按住只触发一次，
+    /// M1 + 右摇杆左右 = 后退 / 前进（除机器人配置外的所有配置）。同一方向按住只触发一次，
     /// 反向时立即触发相反动作，回中后重置，避免按住时连跳多个历史页面。
     private func browserHistory(_ s: PadState) {
         let x = norm(s.rx)
@@ -4873,10 +4870,7 @@ struct ControlPanelView: View {
         if engine.mode == .rider {
             return [("左摇杆", "前进 / 后退 / 左右转向")]
         }
-        if engine.mode == .browser {
-            return [("左摇杆", "移动鼠标"), ("右摇杆", "滚动"), ("M1 + 右摇杆", "← 后退 / → 前进")]
-        }
-        return [("左摇杆", "移动鼠标"), ("右摇杆", "滚动")]
+        return [("左摇杆", "移动鼠标"), ("右摇杆", "滚动"), ("M1 + 右摇杆", "← 后退 / → 前进")]
     }
 
     var body: some View {

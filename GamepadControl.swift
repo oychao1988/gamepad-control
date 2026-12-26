@@ -1543,6 +1543,8 @@ final class Engine: ObservableObject {
     @Published var deadzone = 0.15
     @Published var slowScale = 0.35
     @Published var fastScale = 1.8
+    /// 扳机压感曲线指数：1=线性，>1=轻按细腻、后段快速收紧。
+    @Published var triggerExponent = 1.8
     @Published var showHUD = true
     /// 手柄功能键唤出的按键映射速查浮层（再按一次关闭）。
     @Published var showKeymapOverlay = false
@@ -1756,6 +1758,7 @@ final class Engine: ObservableObject {
         if let v = d.object(forKey: "deadzone") as? Double { deadzone = v }
         if let v = d.object(forKey: "slowScale") as? Double { slowScale = v }
         if let v = d.object(forKey: "fastScale") as? Double { fastScale = v }
+        if let v = d.object(forKey: "triggerExponent") as? Double { triggerExponent = min(3.0, max(1.0, v)) }
         if let v = d.object(forKey: "showHUD") as? Bool { showHUD = v }
         if let v = d.object(forKey: "autoSwitchProfiles") as? Bool { autoSwitchProfiles = v }
         if let v = d.string(forKey: "riderHost") { riderHost = v }
@@ -2128,7 +2131,7 @@ final class Engine: ObservableObject {
         let height = riderHeightTarget
         let roll = riderRollTarget
         riderStateLock.unlock()
-        let speedScale = slowHeld ? slowScale : (fastHeld ? fastScale : 1.0)
+        let speedScale = effectiveSpeedScale(s)
         // 左摇杆同时负责前进/后退（Y）与左右转向（X）；右摇杆在机器人模式下不参与运动。
         let fwd = max(-1.0, min(1.0, -riderNorm(s.ly) * speedScale))
         let turn = max(-1.0, min(1.0, riderNorm(s.lx) * speedScale))
@@ -2637,13 +2640,13 @@ final class Engine: ObservableObject {
         if let value = link.rttMinMs { linkDict["rtt_min_ms"] = value }
         if let value = link.rttMaxMs { linkDict["rtt_max_ms"] = value }
         if let value = link.jitterMs { linkDict["jitter_ms"] = value }
-        let effectiveScale = slowHeld ? slowScale : (fastHeld ? fastScale : 1.0)
+        let live = state()
+        let effectiveScale = effectiveSpeedScale(live)
         let modifiers: [String: Any] = [
             "slow": slowHeld, "fast": fastHeld,
             "slow_scale": slowScale, "fast_scale": fastScale,
             "effective_scale": effectiveScale
         ]
-        let live = state()
         // 状态中心显示与实际操控使用同一套死区：右摇杆回中偏移不再显示成有效输入。
         let leftDeadzone = mode == .rider ? min(deadzone, 0.06) : deadzone
         func stick(_ value: Int, dz: Double) -> Double {
@@ -3238,8 +3241,8 @@ final class Engine: ObservableObject {
         s.hat = h <= 7 ? h : 15
         for n in 1...8 where (b[3] >> (n - 1)) & 1 == 1 { s.buttons.insert(n) }
         for n in 9...15 where (b[4] >> (n - 9)) & 1 == 1 { s.buttons.insert(n) }
-        if s.lt > 60 { s.buttons.insert(30) }
-        if s.rt > 60 { s.buttons.insert(31) }
+        if s.lt > Self.triggerDigitalThreshold { s.buttons.insert(30) }
+        if s.rt > Self.triggerDigitalThreshold { s.buttons.insert(31) }
         return s
     }
 
@@ -3281,8 +3284,8 @@ final class Engine: ObservableObject {
 
         if b5 & 0x80 != 0 { s.lt = 255 }            // ZL
         if b3 & 0x80 != 0 { s.rt = 255 }            // ZR
-        if s.lt > 60 { s.buttons.insert(30) }
-        if s.rt > 60 { s.buttons.insert(31) }
+        if s.lt > Self.triggerDigitalThreshold { s.buttons.insert(30) }
+        if s.rt > Self.triggerDigitalThreshold { s.buttons.insert(31) }
 
         let up = b5 & 0x02 != 0
         let down = b5 & 0x01 != 0
@@ -3664,6 +3667,47 @@ final class Engine: ObservableObject {
         ]
     }
 
+    /// 扳机数字按下的阈值，与 state() / parseSwitchPro 中生成 30/31 按键位保持一致。
+    private static let triggerDigitalThreshold = 60
+
+    /// 把扳机模拟量归一化到 0...1 并套指数曲线：刚触发（>60）≈0，按到底（255）=1。
+    /// 指数 >1 时轻按段变化平缓、后段快速收紧；指数 =1 即线性。
+    /// Switch Pro 的 ZL/ZR 只有 0/255，因此自动退化成原来的固定倍率。
+    private func triggerPressure(_ raw: Int) -> Double {
+        let linear = min(1.0, max(0.0, Double(raw - Self.triggerDigitalThreshold)
+                                  / Double(255 - Self.triggerDigitalThreshold)))
+        return pow(linear, triggerExponent)
+    }
+
+    /// 取「精准（减速）」/「加速」当前所绑扳机的模拟力度；若绑在普通按键上则按满力度，
+    /// 仍使用设置里的固定倍率。
+    private func modifierPressure(isSlow: Bool, s: PadState) -> Double {
+        let (_, _, map) = tickState()
+        for (button, raw) in [(30, s.lt), (31, s.rt)] {
+            guard let a = map[PadTrigger(mods: [], button: button)] else { continue }
+            switch a.kind {
+            case .slow where isSlow, .fast where !isSlow:
+                return triggerPressure(raw)
+            default:
+                break
+            }
+        }
+        return 1.0
+    }
+
+    /// 当前实际倍率：按住扳机时按模拟力度在 1× 与设定倍率之间线性变化。
+    /// 减速：1× → slowScale（越按越慢）；加速：1× → fastScale（越按越快）。
+    private func effectiveSpeedScale(_ s: PadState) -> Double {
+        var mult = 1.0
+        if slowHeld {
+            mult *= 1.0 - (1.0 - slowScale) * modifierPressure(isSlow: true, s: s)
+        }
+        if fastHeld {
+            mult *= 1.0 + (fastScale - 1.0) * modifierPressure(isSlow: false, s: s)
+        }
+        return mult
+    }
+
     private func moveMouse(_ s: PadState, horizontalOnly: Bool = false, horizontalScroll: Bool = true) {
         let now = CACurrentMediaTime()
         let dt = min(max(now - lastTick, 0.001), 0.05)
@@ -3684,9 +3728,7 @@ final class Engine: ObservableObject {
         smoothVY += (vy - smoothVY) * (vy == 0 ? 0.8 : 0.55)
 
         if !clickGuard && (abs(smoothVX) > 0.004 || abs(smoothVY) > 0.004) {
-            var mult = 1.0
-            if slowHeld { mult *= slowScale }
-            if fastHeld { mult *= fastScale }
+            let mult = effectiveSpeedScale(s)
             // 中段更线性，手感更顺；满推仍到 1
             let curve = { (v: Double) in v * (0.4 + 0.6 * abs(v)) }
             let dx = curve(smoothVX) * speed * mult * frame
@@ -5067,6 +5109,12 @@ struct ControlPanelView: View {
                 engine.slowScale = ($0 * 100).rounded() / 100; UserDefaults.standard.set(engine.slowScale, forKey: "slowScale") }), range: 0.1...1.0, unit: "×", format: "%.2f", step: 0.05)
             slider("加速倍率", value: Binding(get: { engine.fastScale }, set: {
                 engine.fastScale = ($0 * 100).rounded() / 100; UserDefaults.standard.set(engine.fastScale, forKey: "fastScale") }), range: 1.0...4.0, unit: "×", format: "%.2f", step: 0.1)
+            slider("压感曲线", value: Binding(get: { engine.triggerExponent }, set: {
+                engine.triggerExponent = ($0 * 10).rounded() / 10; UserDefaults.standard.set(engine.triggerExponent, forKey: "triggerExponent") }), range: 1.0...3.0, unit: "", format: "%.1f", step: 0.1)
+            Text("指数越大轻按越细腻、后段收紧越快；1.0=线性。轻按≈1×，按到底=设定倍率（LT 减速 / RT 加速）")
+                .font(.system(size: 10))
+                .foregroundStyle(Color.white.opacity(0.35))
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(12)
         .background(panel())

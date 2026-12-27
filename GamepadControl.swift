@@ -73,6 +73,8 @@ struct PadState: Equatable {
 private enum HIDProtocol {
     case xinput
     case switchPro
+    /// Xbox 兼容的蓝牙 HID 手柄（北通鲲鹏20 的 XINPUT 蓝牙档会伪装成 045E:02E0）。
+    case xboxBluetooth
 }
 
 struct LogLine: Identifiable {
@@ -3061,7 +3063,14 @@ final class Engine: ObservableObject {
         let bus = IOHIDDeviceGetProperty(dev, kIOHIDTransportKey as CFString) as? String ?? "—"
         let vid = IOHIDDeviceGetProperty(dev, kIOHIDVendorIDKey as CFString) as? Int ?? 0
         let pid = IOHIDDeviceGetProperty(dev, kIOHIDProductIDKey as CFString) as? Int ?? 0
-        let protocolType: HIDProtocol = (vid == 0x057E && pid == 0x2009) ? .switchPro : .xinput
+        let protocolType: HIDProtocol
+        if vid == 0x057E && pid == 0x2009 {
+            protocolType = .switchPro
+        } else if bus == "Bluetooth" && vid == 0x045E {
+            protocolType = .xboxBluetooth
+        } else {
+            protocolType = .xinput
+        }
         stateLock.lock()
         latest = []
         hidProtocol = protocolType
@@ -3073,7 +3082,8 @@ final class Engine: ObservableObject {
         }, Unmanaged.passUnretained(self).toOpaque())
         IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
         let name = String(format: "%@  %04X:%04X%@", product, vid, pid,
-                          protocolType == .switchPro ? "（Switch 模式）" : "")
+                          protocolType == .switchPro ? "（Switch 模式）"
+                          : (protocolType == .xboxBluetooth ? "（蓝牙模式）" : ""))
         DiagnosticsLog.shared.log("手柄已连接 \(name)")
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -3124,6 +3134,13 @@ final class Engine: ObservableObject {
         var a = [UInt8](repeating: 0, count: max(len, 0))
         for i in 0..<a.count { a[i] = p[i] }
         stateLock.lock()
+        // Switch Pro 的 0x30 和 Xbox 蓝牙的 0x01 才是摇杆/按键状态报文；
+        // 其余状态、电量、Home 独立报文直接忽略，避免把有效按键状态短暂清空。
+        if (hidProtocol == .switchPro && a.first != 0x30)
+            || (hidProtocol == .xboxBluetooth && a.first != 0x01) {
+            stateLock.unlock()
+            return
+        }
         latest = a
         frameCount += 1
         lastInputReportAt = Date()
@@ -3239,6 +3256,7 @@ final class Engine: ObservableObject {
         let protocolType = hidProtocol
         stateLock.unlock()
         if protocolType == .switchPro { return parseSwitchPro(b) }
+        if protocolType == .xboxBluetooth { return parseXboxBluetooth(b) }
         var s = PadState()
         guard b.count >= 11 else { return s }
         s.lx = Int(b[5]); s.ly = Int(b[6])
@@ -3248,6 +3266,43 @@ final class Engine: ObservableObject {
         s.hat = h <= 7 ? h : 15
         for n in 1...8 where (b[3] >> (n - 1)) & 1 == 1 { s.buttons.insert(n) }
         for n in 9...15 where (b[4] >> (n - 9)) & 1 == 1 { s.buttons.insert(n) }
+        if s.lt > Self.triggerDigitalThreshold { s.buttons.insert(30) }
+        if s.rt > Self.triggerDigitalThreshold { s.buttons.insert(31) }
+        return s
+    }
+
+    /// Xbox 兼容蓝牙手柄（北通鲲鹏20 XINPUT 蓝牙档会伪装成 045E:02E0；微软 Xbox 手柄
+    /// 走蓝牙时也是同一套 BLE HID 报文）：
+    /// 0=报告 ID 0x01，1-2/3-4/5-6/7-8 左右摇杆（uint16 小端，中心 32768，左/上=0），
+    /// 9-10/11-12 LT/RT（10 位，0-1023），13 低 4 位十字键（0=中，1=上，顺时针），
+    /// 14 A/B/X/Y/LB/RB，15 View/Start/Home（摇杆按下本 App 不使用）。
+    /// 非 0x01 的状态/电量报文会在 ingest 中忽略，避免误触发按键。
+    private func parseXboxBluetooth(_ b: [UInt8]) -> PadState {
+        var s = PadState()
+        guard b.count >= 16, b[0] == 0x01 else { return s }
+        func axis(_ lo: Int, _ hi: Int) -> Int {
+            let v = Int(b[lo]) | (Int(b[hi]) << 8)
+            return max(0, min(255, v >> 8))
+        }
+        s.lx = axis(1, 2)
+        s.ly = axis(3, 4)
+        s.rx = axis(5, 6)
+        s.ry = axis(7, 8)
+        let lt10 = (Int(b[9]) | (Int(b[10]) << 8)) & 0x03FF
+        let rt10 = (Int(b[11]) | (Int(b[12]) << 8)) & 0x03FF
+        s.lt = (lt10 * 255 + 511) / 1023
+        s.rt = (rt10 * 255 + 511) / 1023
+        let hat = Int(b[13] & 0x0F)
+        s.hat = (hat >= 1 && hat <= 8) ? hat - 1 : 15
+        if b[14] & 0x01 != 0 { s.buttons.insert(1) }   // A
+        if b[14] & 0x02 != 0 { s.buttons.insert(2) }   // B
+        if b[14] & 0x08 != 0 { s.buttons.insert(4) }   // X
+        if b[14] & 0x10 != 0 { s.buttons.insert(5) }   // Y
+        if b[14] & 0x40 != 0 { s.buttons.insert(7) }   // LB
+        if b[14] & 0x80 != 0 { s.buttons.insert(8) }   // RB
+        if b[15] & 0x04 != 0 { s.buttons.insert(11) }  // View / Back
+        if b[15] & 0x08 != 0 { s.buttons.insert(12) }  // Menu / Start
+        if b[15] & 0x10 != 0 { s.buttons.insert(13) }  // Xbox / Home
         if s.lt > Self.triggerDigitalThreshold { s.buttons.insert(30) }
         if s.rt > Self.triggerDigitalThreshold { s.buttons.insert(31) }
         return s

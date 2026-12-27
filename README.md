@@ -1,11 +1,12 @@
 # 手柄鼠标控制（macOS 原生）
 
-把北通鲲鹏20 手柄（XInput 的 `20BC` 系列，或 Switch Pro 模式 `057E:2009`）当鼠标 + 快捷键遥控器用。
+把北通鲲鹏20 手柄（XInput 的 `20BC` 系列、Switch Pro 模式 `057E:2009`，或蓝牙模式伪装成的 `Xbox Wireless Controller 045E:02E0`）当鼠标 + 快捷键遥控器用。
 IOKit 直读 HID 报文，用 CGEvent 注入鼠标/键盘事件。
 
 ## 手柄连接模式
 
 - **XInput 模式**：匹配 `usagePage 1 / usage 5` 的标准游戏手柄接口（北通鲲鹏20 的 `20BC` 系列，接收器模式下可能显示为 `BTP-KP20 BFM`）。此模式会读取 LT/RT 的 0–255 模拟量。
+- **蓝牙模式（Xbox 兼容）**：把背部模式档位拨到 XINPUT 蓝牙，macOS 会把它识别成 `Xbox Wireless Controller 045E:02E0`，App 日志显示“（蓝牙模式）”。App 按 Xbox 兼容 BLE HID 报文（报告 ID `0x01`）解析：16 位摇杆换算成 0–255，10 位 LT/RT 换算成 0–255（带压感曲线），十字键低 4 位、A/B/X/Y、LB/RB、View/Start/Home 按 Xbox 布局映射；非 `0x01` 的状态/电量报文会被忽略。微软原厂 Xbox 手柄通过蓝牙连接时也走这套解析。
 - **Switch Pro 模式**：macOS 下接收器或 USB 有线连接可能回退为 `057E:2009`（产品名常见 `BTP-KP20 NS`）。App 同样可以连接，并在日志里显示“（Switch 模式）”。
   - 物理 A/B/X/Y 按手柄上的标识映射到 App 的 A/B/X/Y；十字键、LB/RB、Back/Start、Home 按标准 Switch Pro 0x30 报文解码。
   - ZL/ZR 映射为 LT/RT，属于数字量，没有模拟行程。为了让「精准（减速）」/「加速」在 Switch 模式下也有渐进过程，App 会在按下后约 0.2 秒内把压力从 0 平滑升到 1，松开再平滑回落；XInput 模式仍使用真实按压力度。

@@ -1586,6 +1586,8 @@ final class Engine: ObservableObject {
     private var hidRunLoop: CFRunLoop?
     private var latest: [UInt8] = []      // 由 stateLock 保护
     private var hidProtocol: HIDProtocol = .xinput     // 由 stateLock 保护
+    /// Xbox 蓝牙的 Home/Guide 在独立的 0x02 报文里，不能覆盖主摇杆状态。
+    private var xboxGuideHeld = false                  // 由 stateLock 保护
     private var lastInputReportAt = Date.distantPast   // 由 stateLock 保护
     private let stateLock = NSLock()
     private let tickQueue = DispatchQueue(label: "local.oychao.gamepad.tick", qos: .userInteractive)
@@ -3074,6 +3076,7 @@ final class Engine: ObservableObject {
         stateLock.lock()
         latest = []
         hidProtocol = protocolType
+        xboxGuideHeld = false
         stateLock.unlock()
         IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone))
         IOHIDDeviceRegisterInputReportCallback(dev, buf, 64, { ctx, _, _, _, _, report, len in
@@ -3103,6 +3106,7 @@ final class Engine: ObservableObject {
         stateLock.lock()
         latest = []
         hidProtocol = .xinput
+        xboxGuideHeld = false
         stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -3134,8 +3138,15 @@ final class Engine: ObservableObject {
         var a = [UInt8](repeating: 0, count: max(len, 0))
         for i in 0..<a.count { a[i] = p[i] }
         stateLock.lock()
-        // Switch Pro 的 0x30 和 Xbox 蓝牙的 0x01 才是摇杆/按键状态报文；
-        // 其余状态、电量、Home 独立报文直接忽略，避免把有效按键状态短暂清空。
+        // Switch Pro 的 0x30 才是摇杆/按键状态报文；Xbox 蓝牙的摇杆/按键在 0x01，
+        // Home/Guide 在独立的 0x02（System Main Menu），不能覆盖主状态。
+        if hidProtocol == .xboxBluetooth, a.first == 0x02 {
+            xboxGuideHeld = a.count >= 2 && (a[1] & 0x01) != 0
+            frameCount += 1
+            lastInputReportAt = Date()
+            stateLock.unlock()
+            return
+        }
         if (hidProtocol == .switchPro && a.first != 0x30)
             || (hidProtocol == .xboxBluetooth && a.first != 0x01) {
             stateLock.unlock()
@@ -3254,9 +3265,10 @@ final class Engine: ObservableObject {
         stateLock.lock()
         let b = latest
         let protocolType = hidProtocol
+        let guideHeld = xboxGuideHeld
         stateLock.unlock()
         if protocolType == .switchPro { return parseSwitchPro(b) }
-        if protocolType == .xboxBluetooth { return parseXboxBluetooth(b) }
+        if protocolType == .xboxBluetooth { return parseXboxBluetooth(b, guideHeld: guideHeld) }
         var s = PadState()
         guard b.count >= 11 else { return s }
         s.lx = Int(b[5]); s.ly = Int(b[6])
@@ -3274,10 +3286,11 @@ final class Engine: ObservableObject {
     /// Xbox 兼容蓝牙手柄（北通鲲鹏20 XINPUT 蓝牙档会伪装成 045E:02E0；微软 Xbox 手柄
     /// 走蓝牙时也是同一套 BLE HID 报文）：
     /// 0=报告 ID 0x01，1-2/3-4/5-6/7-8 左右摇杆（uint16 小端，中心 32768，左/上=0），
-    /// 9-10/11-12 LT/RT（10 位，0-1023），13 低 4 位十字键（0=中，1=上，顺时针），
-    /// 14 A/B/X/Y/LB/RB，15 View/Start/Home（摇杆按下本 App 不使用）。
-    /// 非 0x01 的状态/电量报文会在 ingest 中忽略，避免误触发按键。
-    private func parseXboxBluetooth(_ b: [UInt8]) -> PadState {
+    /// 9-10/11-12 LT/RT（10 位，0-1023），13 低 4 位十字键（0=中，1=上，顺时针）。
+    /// 14-15 是 HID Descriptor 里连续的 10 个 Button Usage（1..10）：
+    /// A、B、X、Y、LB、RB、Back、Start、LS、RS。这里按本 App 在 XInput/Switch 模式下的
+    /// 既有按键号映射（LS/RS 对应 M1/M2），Home/Guide 来自单独的 0x02 报文。
+    private func parseXboxBluetooth(_ b: [UInt8], guideHeld: Bool) -> PadState {
         var s = PadState()
         guard b.count >= 16, b[0] == 0x01 else { return s }
         func axis(_ lo: Int, _ hi: Int) -> Int {
@@ -3294,15 +3307,14 @@ final class Engine: ObservableObject {
         s.rt = (rt10 * 255 + 511) / 1023
         let hat = Int(b[13] & 0x0F)
         s.hat = (hat >= 1 && hat <= 8) ? hat - 1 : 15
-        if b[14] & 0x01 != 0 { s.buttons.insert(1) }   // A
-        if b[14] & 0x02 != 0 { s.buttons.insert(2) }   // B
-        if b[14] & 0x08 != 0 { s.buttons.insert(4) }   // X
-        if b[14] & 0x10 != 0 { s.buttons.insert(5) }   // Y
-        if b[14] & 0x40 != 0 { s.buttons.insert(7) }   // LB
-        if b[14] & 0x80 != 0 { s.buttons.insert(8) }   // RB
-        if b[15] & 0x04 != 0 { s.buttons.insert(11) }  // View / Back
-        if b[15] & 0x08 != 0 { s.buttons.insert(12) }  // Menu / Start
-        if b[15] & 0x10 != 0 { s.buttons.insert(13) }  // Xbox / Home
+        let buttons = UInt16(b[14]) | (UInt16(b[15]) << 8)
+        let pressed: [UInt16] = [0x0001, 0x0002, 0x0004, 0x0008, 0x0010,
+                                 0x0020, 0x0040, 0x0080, 0x0100, 0x0200]
+        let appButtons = [1, 2, 4, 5, 7, 8, 11, 12, 14, 15]
+        for (mask, appButton) in zip(pressed, appButtons) where buttons & mask != 0 {
+            s.buttons.insert(appButton)
+        }
+        if guideHeld { s.buttons.insert(13) }
         if s.lt > Self.triggerDigitalThreshold { s.buttons.insert(30) }
         if s.rt > Self.triggerDigitalThreshold { s.buttons.insert(31) }
         return s

@@ -64,6 +64,8 @@ struct PadState: Equatable {
     var lt = 0, rt = 0
     var hat = 15
     var buttons: Set<Int> = []
+    /// Switch Pro 的 ZL/ZR 只有 0/255，没有可插值的模拟量。
+    var isSwitchPro = false
 }
 
 /// 手柄 HID 协议。北通鲲鹏20 在接收器/有线模式下可能回退成 Switch Pro 模式，
@@ -1695,6 +1697,11 @@ final class Engine: ObservableObject {
     private var activeModeActions: [Int: ModeAction] = [:]
     private var slowHeld = false
     private var fastHeld = false
+    /// Switch Pro 数字扳机的渐进压力：按下后按短时间常数升到 1，松开后平滑回落。
+    /// XInput 模拟扳机仍直接使用真实按压力度，不经过这个斜坡。
+    private var switchSlowRamp = 0.0
+    private var switchFastRamp = 0.0
+    private static let switchRampTimeConstant = 0.06
     /// 删除键按住连发：为 nil 表示当前没在连发。
     private var deleteRepeatNext: Double?
     private static let deleteRepeatDelay: Double = 0.4
@@ -3251,6 +3258,7 @@ final class Engine: ObservableObject {
     /// 9-11=右摇杆，12=振动，13 起是 IMU。
     private func parseSwitchPro(_ b: [UInt8]) -> PadState {
         var s = PadState()
+        s.isSwitchPro = true
         guard b.count >= 12, b[0] == 0x30 else { return s }
 
         let lxRaw = Int(b[6]) | ((Int(b[7]) & 0x0F) << 8)
@@ -3419,6 +3427,7 @@ final class Engine: ObservableObject {
         publishTester(s, now: now)
         let homeDown = s.buttons.contains(13)
         let (pid, tickModeNow, actionMap) = tickState()
+        updateSwitchTriggerRamps(s, dt: tickGap, map: actionMap)
         pushRiderTelemetryIfDue()
 
         // 网页（恒大之家探索模式等）正在前台使用时，暂停所有键鼠输出。
@@ -3679,15 +3688,38 @@ final class Engine: ObservableObject {
         return pow(linear, triggerExponent)
     }
 
+    /// Switch 模式的数字扳机没有压力值可用：按下后让压力在约 0.2 秒内平滑升到 1，
+    /// 松开后平滑回落，避免倍率瞬间跳变。只有「减速/加速」确实绑在 LT/RT 时才推进。
+    private func updateSwitchTriggerRamps(_ s: PadState, dt: Double, map: [PadTrigger: ModeAction]) {
+        guard s.isSwitchPro else {
+            switchSlowRamp = 0
+            switchFastRamp = 0
+            return
+        }
+        let k = 1 - exp(-min(max(dt, 0), 0.05) / Self.switchRampTimeConstant)
+        var slowTarget = 0.0
+        if case .slow? = map[PadTrigger(mods: [], button: 30)]?.kind {
+            slowTarget = s.lt > Self.triggerDigitalThreshold ? 1 : 0
+        }
+        var fastTarget = 0.0
+        if case .fast? = map[PadTrigger(mods: [], button: 31)]?.kind {
+            fastTarget = s.rt > Self.triggerDigitalThreshold ? 1 : 0
+        }
+        switchSlowRamp += (slowTarget - switchSlowRamp) * k
+        switchFastRamp += (fastTarget - switchFastRamp) * k
+    }
+
     /// 取「精准（减速）」/「加速」当前所绑扳机的模拟力度；若绑在普通按键上则按满力度，
-    /// 仍使用设置里的固定倍率。
+    /// 仍使用设置里的固定倍率。Switch 模式的数字扳机改用斜坡压力。
     private func modifierPressure(isSlow: Bool, s: PadState) -> Double {
         let (_, _, map) = tickState()
         for (button, raw) in [(30, s.lt), (31, s.rt)] {
             guard let a = map[PadTrigger(mods: [], button: button)] else { continue }
             switch a.kind {
-            case .slow where isSlow, .fast where !isSlow:
-                return triggerPressure(raw)
+            case .slow where isSlow:
+                return s.isSwitchPro ? switchSlowRamp : triggerPressure(raw)
+            case .fast where !isSlow:
+                return s.isSwitchPro ? switchFastRamp : triggerPressure(raw)
             default:
                 break
             }
@@ -3697,12 +3729,13 @@ final class Engine: ObservableObject {
 
     /// 当前实际倍率：按住扳机时按模拟力度在 1× 与设定倍率之间线性变化。
     /// 减速：1× → slowScale（越按越慢）；加速：1× → fastScale（越按越快）。
+    /// Switch 模式下松开扳机后斜坡仍在回落，要继续应用对应的倍率。
     private func effectiveSpeedScale(_ s: PadState) -> Double {
         var mult = 1.0
-        if slowHeld {
+        if slowHeld || (s.isSwitchPro && switchSlowRamp > 0.001) {
             mult *= 1.0 - (1.0 - slowScale) * modifierPressure(isSlow: true, s: s)
         }
-        if fastHeld {
+        if fastHeld || (s.isSwitchPro && switchFastRamp > 0.001) {
             mult *= 1.0 + (fastScale - 1.0) * modifierPressure(isSlow: false, s: s)
         }
         return mult
@@ -4089,6 +4122,8 @@ final class Engine: ObservableObject {
         paddleBothDownAt = nil
         slowHeld = false
         fastHeld = false
+        switchSlowRamp = 0
+        switchFastRamp = 0
         deleteRepeatNext = nil
         resetRiderState(stopLink: true)
     }

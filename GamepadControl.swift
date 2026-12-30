@@ -3917,6 +3917,9 @@ final class Engine: ObservableObject {
 
     /// 合成事件用绝对坐标；推到屏幕边缘时把 virtualCursor 限制在显示器内，
     /// 否则虚拟位置会一直飞出屏幕，反向推杆时要等它“飞回来”才能移动。
+    /// 注意 CGDisplayBounds 的 maxX/maxY 是开区间上界（宽高本身），合法的最后一行/列
+    /// 像素是 maxX-1 / maxY-1。钳到 maxY 会让光标实际停在屏幕外 1px，
+    /// 贴底边触发的系统 UI（Dock 自动显示、底部热区等）就收不到落在屏内的光标。
     private func clampToActiveDisplays(_ point: CGPoint) -> CGPoint {
         let now = CACurrentMediaTime()
         if cachedDisplayBounds.isEmpty || now - lastDisplayRefresh > 1 {
@@ -3932,8 +3935,8 @@ final class Engine: ObservableObject {
         var bestDistance = CGFloat.greatestFiniteMagnitude
         for b in cachedDisplayBounds {
             if b.contains(point) { return point }
-            let x = min(max(point.x, b.minX), b.maxX)
-            let y = min(max(point.y, b.minY), b.maxY)
+            let x = min(max(point.x, b.minX), b.maxX - 1)
+            let y = min(max(point.y, b.minY), b.maxY - 1)
             let d = hypot(point.x - x, point.y - y)
             if d < bestDistance {
                 bestDistance = d
